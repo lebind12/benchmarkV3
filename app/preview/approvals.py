@@ -332,6 +332,16 @@ def section_approval_status(
     )
 
 
+def selected_context_version(session: Session, requested: str | None) -> str | None:
+    """Resolve the opt-in against the active approval for the current workflow."""
+    if not requested:
+        return None
+    from app.preview.registry import CONTEXT_FORECAST_WORKFLOW
+
+    status = section_approval_status(session, CONTEXT_FORECAST_WORKFLOW)
+    return requested if status.approved and status.current_version == requested else None
+
+
 def describe_approvals(
     session: Session, workflow_ids: Sequence[str] | None = None
 ) -> dict[str, Any]:

@@ -67,12 +67,13 @@ import re
 import uuid
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.preview.bundle_pipeline import BUNDLE_PIPELINE_VERSION
 from app.preview.contracts import OperationKind
 from app.preview.models import PreviewRun
+from app.preview.registry import CONTEXT_FORECAST_TRIAL_CONFIG
 
 __all__ = [
     "ERROR_PREFIX",
@@ -181,8 +182,12 @@ def find_requested_run(
     statement = (
         select(PreviewRun)
         .where(PreviewRun.label.contains(marker, autoescape=True))
-        .where(PreviewRun.operation_kind == OperationKind.PREVIEW.value)
-        .where(PreviewRun.config_version == BUNDLE_PIPELINE_VERSION)
+        .where(or_(
+            and_(PreviewRun.operation_kind == OperationKind.PREVIEW.value,
+                 PreviewRun.config_version == BUNDLE_PIPELINE_VERSION),
+            and_(PreviewRun.operation_kind == OperationKind.MODULE.value,
+                 PreviewRun.config_version == CONTEXT_FORECAST_TRIAL_CONFIG),
+        ))
         .order_by(PreviewRun.requested_at.desc())
         .limit(20)
     )

@@ -46,6 +46,7 @@ __all__ = [
     "DISCOVERY_GROUP_ALIASES",
     "DISCOVERY_GROUP_MEDIA_ODDS",
     "DISCOVERY_GROUP_PLAYERS_INJURY",
+    "DISCOVERY_GROUP_CONTEXT",
     "DISCOVERY_STATUSES",
     "INFORMATION_BUNDLE_VERSION",
     "MAX_BUNDLE_INPUT_CHARS",
@@ -178,20 +179,25 @@ MAX_SEARCH_FINDINGS_PER_SECTION = 8
 MAX_SEARCH_FINDING_CHARS = 600
 MAX_SEARCH_MATERIAL_CHARS = 4000
 
-# 두 조사 묶음(설계 ②). A그룹은 선수·부상, B그룹은 외부 전망·배당이다.
+# 조사 묶음(설계 ②). A그룹은 선수·부상, B그룹은 외부 전망·배당, C그룹은 경기 맥락이다.
 DISCOVERY_GROUP_PLAYERS_INJURY = "players_injury"
 DISCOVERY_GROUP_MEDIA_ODDS = "media_odds"
+# C그룹: 대회 이해관계·경기의 의미·킥오프 전 사건. 최종 전망이 한 줄·맥락·전망을
+# 이룰 때만 쓰고, 다른 섹션이 이 그룹 자료를 끌어다 쓰지 않는다.
+DISCOVERY_GROUP_CONTEXT = "match_context"
 DISCOVERY_GROUPS: tuple[str, ...] = (
     DISCOVERY_GROUP_PLAYERS_INJURY,
     DISCOVERY_GROUP_MEDIA_ODDS,
+    DISCOVERY_GROUP_CONTEXT,
 )
 
-# B(`app.preview.discovery`)는 자기 묶음 이름(`people`/`outlook`)을 쓴다. 이름을 서로
-# 고치지 않도록 여기서 별칭만 받아 canonical 값으로 맞춘다. 두 표기가 모두 검증을
+# B(`app.preview.discovery`)는 자기 묶음 이름(`people`/`outlook`/`context`)을 쓴다. 이름을
+# 서로 고치지 않도록 여기서 별칭만 받아 canonical 값으로 맞춘다. 표기가 모두 검증을
 # 통과하며, 저장은 `discovery_group` 그대로 남겨 어느 쪽이 보냈는지도 확인할 수 있다.
 DISCOVERY_GROUP_ALIASES: Mapping[str, str] = {
     "people": DISCOVERY_GROUP_PLAYERS_INJURY,
     "outlook": DISCOVERY_GROUP_MEDIA_ODDS,
+    "context": DISCOVERY_GROUP_CONTEXT,
 }
 
 # 조사 묶음 하나의 종료 상태. '진행 중'을 완료로 세지 않는다.
@@ -420,6 +426,7 @@ class BundleSource:
     method: str
     title: str | None = None
     published_at: datetime | None = None
+    modified_at: datetime | None = None
     captured_at: datetime | None = None
     stored_capture_at: datetime | None = None
     http_status: int | None = None
@@ -438,8 +445,11 @@ class BundleSource:
         return bool(self.passages) and self.failure is None
 
     def to_dict(self) -> dict[str, Any]:
+        fields = _plain(self)
+        if self.modified_at is None:
+            fields.pop("modified_at", None)
         return {
-            **_plain(self),
+            **fields,
             "passages": [item.to_dict() for item in self.passages],
             "delivered_chars": sum(
                 item.char_count if item.char_count is not None else len(item.text)
@@ -459,6 +469,7 @@ class BundleSource:
             method=str(data.get("method") or "unavailable"),
             title=data.get("title"),
             published_at=_moment(data.get("published_at")),
+            modified_at=_moment(data.get("modified_at")),
             captured_at=_moment(data.get("captured_at")),
             stored_capture_at=_moment(data.get("stored_capture_at")),
             http_status=_int_or_none(data.get("http_status")),
@@ -584,6 +595,9 @@ class SearchFinding:
     # `url`/`sources`의 출처(위 `SEARCH_URL_PROVENANCE`). 도구 메타로 확인된 주소와 모델이
     # 적은 주소를 섞지 않는다. 확신할 수 없으면 `model_provided`다.
     url_provenance: str = "none"
+    # 그 출처의 **게시일**. 조사 응답이 알려준 날짜만 담고, 없으면 `None`이다(추측 금지).
+    # 경기 맥락(`DISCOVERY_GROUP_CONTEXT`)은 이 값이 킥오프 이전으로 확인된 줄만 쓴다.
+    published_at: datetime | None = None
 
     @property
     def deliverable(self) -> bool:
@@ -634,6 +648,7 @@ class SearchFinding:
             "is_search_snippet": self.is_search_snippet,
             "is_ai_summary": self.material_type == "search_ai_summary",
             "deliverable": self.deliverable,
+            "published_at": _plain(self.published_at),
         }
 
     @classmethod
@@ -671,6 +686,7 @@ class SearchFinding:
                 if str(data.get("url_provenance") or "") in SEARCH_URL_PROVENANCE
                 else ("model_provided" if (data.get("url") or data.get("sources")) else "none")
             ),
+            published_at=_moment(data.get("published_at")),
         )
 
 
@@ -697,10 +713,14 @@ class DbSnapshot:
     diagnostics: tuple[str, ...] = ()
     artifact_id: uuid.UUID | None = None
     readable: bool = False
+    standings_neighbors: tuple[Mapping[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        base = _plain(self)
+        if not self.standings_neighbors:
+            base.pop("standings_neighbors", None)
         return {
-            **_plain(self),
+            **base,
             "teams": [dict(item) for item in self.teams],
             "standings": [dict(item) for item in self.standings],
             "injuries": [dict(item) for item in self.injuries],
@@ -758,6 +778,9 @@ class DbSnapshot:
                 else None
             ),
             readable=bool(payload.get("readable")),
+            standings_neighbors=tuple(
+                dict(item) for item in payload.get("standings_neighbors") or () if isinstance(item, Mapping)
+            ),
         )
 
 
@@ -1025,6 +1048,8 @@ class InformationBundle:
     bundle_version: str = INFORMATION_BUNDLE_VERSION
     mode: str = "live"
     as_of: datetime | None = None
+    # Bound for original article captures, fixed by this collection run.
+    article_capture_cutoff_at: datetime | None = None
     build_note: str | None = None
     bundle_hash: str | None = None
 
@@ -1070,6 +1095,8 @@ class InformationBundle:
             "team_id_space": self.team_id_space,
             "collected_at": _plain(self.collected_at),
             "as_of": _plain(self.as_of),
+            **({"article_capture_cutoff_at": _plain(self.article_capture_cutoff_at)}
+               if self.article_capture_cutoff_at is not None else {}),
             "mode": self.mode,
             "sources": [item.to_dict() for item in self.sources],
             "db_snapshot": self.db_snapshot.to_dict() if self.db_snapshot else None,
@@ -1157,6 +1184,7 @@ class InformationBundle:
             ),
             mode=str(payload.get("mode") or "live"),
             as_of=_moment(payload.get("as_of")),
+            article_capture_cutoff_at=_moment(payload.get("article_capture_cutoff_at")),
             build_note=payload.get("build_note"),
             bundle_hash=payload.get("bundle_hash"),
         )
@@ -1710,6 +1738,8 @@ def bundle_source_from_collection(source: Any, *, group: str) -> BundleSource:
         method=_method_for_source(source),
         title=_attr(source, "title"),
         captured_at=collected_at if isinstance(collected_at, datetime) else None,
+        published_at=_attr(source, "published_at"),
+        modified_at=_attr(source, "modified_at"),
         http_status=_attr(source, "http_status"),
         redirects=len(_attr(source, "redirects") or ()) or None,
         extractor=_attr(source, "extractor"),

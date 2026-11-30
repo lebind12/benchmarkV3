@@ -1850,8 +1850,8 @@ describe('프리뷰 탭 — 게시는 워크플로우 승인에 의존하지 않
         }),
       ),
     )
-    homePreviewApi.getHomePreviewDocument = vi.fn().mockResolvedValue(
-      ok({ status: 'available', run_id: 'run-1', complete: true, sections: [] }),
+    homePreviewApi.getHomePreviewDocument.mockResolvedValue(
+      { status: 'available', run_id: 'run-1', complete: true, sections: [] },
     )
 
     const wrapper = mount(PreviewPanel, mountOptions())

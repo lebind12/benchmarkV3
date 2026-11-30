@@ -692,3 +692,55 @@ def test_newer_successful_run_still_wins_over_older_one(monkeypatch):
     assert result["status"] == "available"
     assert result["run_id"] == str(new_run)
     assert result["sections"][0]["body"] == "새 정상 본문"
+
+
+def test_trial_is_excluded_and_context_claim_projects_without_raw_identifiers():
+    from types import SimpleNamespace
+    from app.preview.registry import CONTEXT_FORECAST_TRIAL_CONFIG, CONTEXT_FORECAST_WORKFLOW
+    from app.preview.section_structured import structured_from_payload
+
+    assert not pinned._is_eligible_document_run(SimpleNamespace(
+        status="succeeded", operation_kind="preview", mode="live",
+        config_version=CONTEXT_FORECAST_TRIAL_CONFIG,
+    ))
+    raw = {"structured": {
+        "forecast": {"score": "2-1"},
+        "context_card": {"version": "context-card-1", "context": [
+            {"text": "컵 준결승 진출이 걸렸습니다.", "source": {
+                "kind": "article", "label": "공식 발표", "url": "https://example.test/fixtures",
+                "artifact_id": "internal-fixture-artifact",
+            }}
+        ]},
+    }}
+    row = section(CONTEXT_FORECAST_WORKFLOW, result_id="section", body="컵 전망")
+    row["structured"] = structured_from_payload(raw, workflow_id=CONTEXT_FORECAST_WORKFLOW)
+    published = pinned.project_document({"run_id": "run", "rows": [row]}, external_id=12)
+    forecast = published["sections"][0]["structured"]["forecast"]
+    assert forecast["score"] == "2-1"
+    assert forecast["context_card"]["context"][0]["source"]["url"] == "https://example.test/fixtures"
+    assert "internal-fixture-artifact" not in str(published)
+
+
+def test_context_v2_preserves_only_valid_citations_after_source_projection():
+    from app.preview.registry import CONTEXT_FORECAST_WORKFLOW
+    from app.preview.section_structured import structured_from_payload
+
+    raw = {
+        "forecast": {"score": "1-2"},
+        "context_card": {
+            "version": "context-card-2",
+            "reasons": [
+                {"text": "잘못된 주소", "source": {"kind": "article", "label": "문서", "url": "file:///secret"}},
+                {"text": "원문 사실", "source": {"kind": "article", "label": "공식", "url": "https://example.test"}},
+            ],
+            "outlook": [
+                {"text": "첫 전망", "evidence_numbers": [2], "internal_id": "hidden"},
+                {"text": "버릴 전망", "evidence_numbers": [1]},
+            ],
+            "limitations": ["확인 범위가 제한됨"],
+        },
+    }
+    card = structured_from_payload(raw, workflow_id=CONTEXT_FORECAST_WORKFLOW)["forecast"]["context_card"]
+    assert len(card["reasons"]) == 1
+    assert card["outlook"] == [{"text": "첫 전망", "evidence_numbers": [1]}]
+    assert card["limitations"] == ["확인 범위가 제한됨"]

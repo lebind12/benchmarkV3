@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -43,10 +44,12 @@ from app.preview.provider import (
 )
 from app.preview.retry import sleep_seconds as provider_sleep_seconds
 from app.preview.retry import RunBudget
+from app.preview.version_manifest import CONTEXT_DISCOVERY_PROMPT
 
 __all__ = [
     "GROUP_OUTLOOK",
     "GROUP_PEOPLE",
+    "GROUP_CONTEXT",
     "GROUPS",
     "LOGICAL_CALL_IDS",
     "PROMPT_PATHS",
@@ -63,17 +66,24 @@ __all__ = [
 
 GROUP_PEOPLE = "people"
 GROUP_OUTLOOK = "outlook"
-GROUPS: tuple[str, ...] = (GROUP_PEOPLE, GROUP_OUTLOOK)
+# 묶음 C: 경기의 맥락(대회 이해관계·의미·사건). A/B와 **같은 D0 다음에 병렬**로 돌며,
+# 자기 후보만 수집 단계에 넘긴다. 이 묶음의 자료는 출처 시점(published_at)이 이 경기
+# 킥오프 이전으로 확인된 것만 맥락 문장에 쓴다(경기 후 결과가 새지 않게 한다).
+GROUP_CONTEXT = "context"
+CARABAO_FORMAT_URL = "https://www.efl.com/competitions/carabao-cup/about-the-carabao-cup/"
+GROUPS: tuple[str, ...] = (GROUP_PEOPLE, GROUP_OUTLOOK, GROUP_CONTEXT)
 
-# 묶음마다 논리 호출 id가 다르다. 예산·기록에서 두 조사를 같은 호출로 뭉개지 않는다.
+# 묶음마다 논리 호출 id가 다르다. 예산·기록에서 조사를 같은 호출로 뭉개지 않는다.
 LOGICAL_CALL_IDS: dict[str, str] = {
     GROUP_PEOPLE: "discovery_people",
     GROUP_OUTLOOK: "discovery_outlook",
+    GROUP_CONTEXT: "discovery_context",
 }
 
 MODULE_IDS: dict[str, str] = {
     GROUP_PEOPLE: "D1",
     GROUP_OUTLOOK: "D2",
+    GROUP_CONTEXT: "D3",
 }
 
 # - v2: URL만이 아니라 **검색을 사용해 정리한 주제별 요약**(`summary`)과 인용 주소를
@@ -81,11 +91,14 @@ MODULE_IDS: dict[str, str] = {
 PROMPT_VERSIONS: dict[str, str] = {
     GROUP_PEOPLE: "discovery_people/v2",
     GROUP_OUTLOOK: "discovery_outlook/v2",
+    # 새 묶음이다(v1). 대회 이해관계·의미·사건만 묻고, 출처 게시 시점을 함께 내게 한다.
+    GROUP_CONTEXT: CONTEXT_DISCOVERY_PROMPT,
 }
 
 PROMPT_PATHS: dict[str, str] = {
     GROUP_PEOPLE: "discovery_people.md",
     GROUP_OUTLOOK: "discovery_outlook.md",
+    GROUP_CONTEXT: "discovery_context.md",
 }
 
 STATUS_COMPLETED = "completed"
@@ -633,8 +646,42 @@ SUMMARY_TOPICS: tuple[str, ...] = (
     "외부 전망",
     "예상 스코어",
     "배당 표",
+    # 묶음 C(경기 맥락)가 쓰는 주제. 다른 묶음이 이 표기를 써도 그대로 보존한다.
+    "대회 이해관계",
+    "경기의 의미",
+    "킥오프 전 사건",
     "기타",
 )
+
+# 묶음 C의 주제. 이 표기에만 경기 전 시점 조건을 적용한다.
+CONTEXT_SUMMARY_TOPICS: tuple[str, ...] = (
+    "대회 이해관계",
+    "경기의 의미",
+    "킥오프 전 사건",
+)
+
+_DATE_TEXT = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})")
+
+
+def parse_published_at(value: Any) -> datetime | None:
+    """출처 게시일(`YYYY-MM-DD`)을 UTC 자정 시각으로 읽는다. 못 읽으면 `None`.
+
+    날짜만 오는 값을 **시각으로 추정해 채우지 않는다**. 그래서 하루 단위 경계만
+    판정하고, 같은 날짜는 보수적으로 "그날 종료 이전"으로 보지 않는다(호출부가
+    `_published_before`에서 하루 여유를 둔다).
+    """
+    if not isinstance(value, str):
+        return None
+    match = _DATE_TEXT.match(value)
+    if not match:
+        return None
+    try:
+        return datetime(
+            int(match.group(1)), int(match.group(2)), int(match.group(3)),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
 
 
 def parse_research_summary(payload: Mapping[str, Any], *, group: str) -> tuple[dict[str, Any], ...]:
@@ -685,6 +732,9 @@ def parse_research_summary(payload: Mapping[str, Any], *, group: str) -> tuple[d
                     else None
                 ),
                 "unverified": bool(item.get("unverified")),
+                # 출처 게시일. 묶음 C(맥락)는 이 값으로 **킥오프 이전 자료인지**를
+                # 판정한다. 다른 묶음은 프롬프트가 이 필드를 요구하지 않으므로 `None`이다.
+                "published": parse_published_at(item.get("published")),
                 "index": index,
             }
         )
@@ -938,6 +988,8 @@ def discover_candidates(
             "sources": list(item["sources"]),
             "unverified": bool(item.get("unverified")),
             "url_provenance": _provenance(list(item["sources"])),
+            # 조사 응답이 알려준 출처 게시일. 없으면 `None`이다(추측해 채우지 않는다).
+            "published_at": item.get("published"),
         }
         for item in parsed.research_summary
     ]

@@ -961,6 +961,7 @@ export type ReaderPreview = {
    * 옛 S1 경로 응답에는 이 키가 없다(그때는 기존 필드만 쓴다).
    */
   sections?: ReaderPreviewSection[]
+  context_forecast?: unknown
   /** 필수 섹션 본문이 모두 준비됐는지. false면 부분 결과이며 정상 완료가 아니다. */
   complete?: boolean
   /**

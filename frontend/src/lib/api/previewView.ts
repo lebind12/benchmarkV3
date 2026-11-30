@@ -28,6 +28,7 @@ import type {
   SectionResultView,
   SectionResultsResponse,
 } from '@/features/match-preview/types'
+import { CONTEXT_FORECAST_WORKFLOW, readContextForecast, type ContextForecast } from './contextForecast'
 import type { FixtureCandidate } from '@/features/match-preview/fixtures'
 import type { PreviewRunData } from '@/lib/api/preview'
 
@@ -122,6 +123,7 @@ export type MatchPreviewView = {
   fixture: MatchPreviewFixture
   generated_at: string | null
   forecast: MatchPreviewForecast
+  contextForecast?: ContextForecast | null
   /** 선수 카드가 그리지 않는 나머지 저장 문장(도입 문장 등). */
   playerIntro: string[]
   players: MatchPreviewPlayer[]
@@ -825,6 +827,7 @@ export function toMatchPreviewView(
   return {
     fixture,
     generated_at: text(preview?.generated_at),
+    contextForecast: readContextForecast(record(picked[CONTEXT_FORECAST_WORKFLOW]?.structured)?.forecast),
     forecast: {
       // 구조화 전망이 없으면 이 카드를 그리지 않고 본문을 통째로 아래에 남긴다.
       forecastLines: structuredForecast

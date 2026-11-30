@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -2004,6 +2004,7 @@ class BundlePreviewRunRequest(BaseModel):
     label: str | None = Field(default=None, max_length=200)
     # 화면이 만든 요청 식별자(UUID). 같은 값의 재전달은 중복 실행을 만들지 않는다.
     request_id: UUID | None = None
+    include_context: bool = False
 
 
 class BundlePreviewRunResponse(BaseModel):
@@ -2022,6 +2023,130 @@ class BundlePreviewRunResponse(BaseModel):
     budget: dict = Field(default_factory=dict)
     unavailable_reason: str | None = None
     note: str
+
+
+@router.post("/bundle-jobs", status_code=status.HTTP_202_ACCEPTED, response_model=BundlePreviewRunResponse)
+def queue_bundle_preview(
+    payload: BundlePreviewRunRequest,
+    tasks: BackgroundTasks,
+    session: Session = Depends(get_db),
+    principal: PreviewPrincipal = Depends(require_preview_admin),
+) -> BundlePreviewRunResponse:
+    from app.preview import preview_test_requests as requests
+    from app.preview.contracts import ExecutionContext, FixtureIdentity, OperationKind, RunStatus
+    from app.preview.registry import CONTEXT_FORECAST_TRIAL_CONFIG
+    from app.preview.retry import BudgetLimits
+    from app.services import match_preview as service
+
+    if payload.mode != RunMode.LIVE.value or not payload.include_context or payload.request_id is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "live 맥락 시험에는 요청 ID가 필요합니다.")
+    try:
+        with requests.request_lock(payload.request_id):
+            run = requests.find_requested_run(session, payload.request_id, actor_id=principal.user_id)
+            if run is None:
+                if _model_transport(RunMode.LIVE) is None:
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "실제 모델 설정을 확인하세요.")
+                reader = _fixture_reader()
+                try:
+                    _refuse_conflicting_fixture_identifiers(payload, reader=reader)
+                    resolution = service.resolve_stored_fixture(payload.fixture_id, reader=reader)
+                finally:
+                    close = getattr(reader, "close", None)
+                    if callable(close):
+                        close()
+                run = store.store_run(
+                    session,
+                    ExecutionContext(
+                        run_id=uuid.uuid4(), operation_kind=OperationKind.MODULE,
+                        environment=Environment.DEV, mode=RunMode.LIVE, actor_id=principal.user_id,
+                        config_version=CONTEXT_FORECAST_TRIAL_CONFIG,
+                        limits=BudgetLimits(normal_model_calls=7).execution_limits(),
+                    ),
+                    fixture=FixtureIdentity.from_dict(resolution.fixture),
+                    fixture_label=resolution.label,
+                    label=requests.label_with_request(payload.label, payload.request_id, default="경기 맥락 프리뷰 시험"),
+                    status=RunStatus.QUEUED,
+                )
+                session.commit()
+            else:
+                requests.ensure_same_fixture(run, fixture_id=payload.fixture_id)
+                if run.config_version != CONTEXT_FORECAST_TRIAL_CONFIG:
+                    raise requests.RequestConflict("같은 request_id의 전망 형식이 다릅니다.")
+            if run.status == RunStatus.QUEUED.value:
+                tasks.add_task(_execute_bundle_job, run.id, payload.fixture_id, principal.user_id)
+            return _bundle_job_status(session, run)
+    except (requests.RequestConflict, requests.RequestInFlight) as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except requests.RequestLockUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from None
+    except service.FixtureResolutionError as exc:
+        raise HTTPException(exc.status_hint or status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+
+
+def _execute_bundle_job(run_id: UUID, fixture_id: int, actor_id: int) -> None:
+    from app.preview.preview_test_requests import RequestInFlight, RequestLockUnavailable, request_lock
+
+    try:
+        with request_lock(run_id):
+            _run_claimed_bundle_job(run_id, fixture_id, actor_id)
+    except (RequestInFlight, RequestLockUnavailable):
+        # A second worker may already own the job. A still-queued request can be resubmitted.
+        return
+
+
+def _run_claimed_bundle_job(run_id: UUID, fixture_id: int, actor_id: int) -> None:
+    from app.preview.contracts import FailureCode, QualityStatus, RunStatus
+    from app.preview.db import get_session_factory
+    from app.services import match_preview as service
+
+    with get_session_factory()() as session:
+        try:
+            transport = _model_transport(RunMode.LIVE)
+            if transport is None:
+                raise RuntimeError("model transport unavailable")
+            service.generate_match_preview(
+                fixture_id=fixture_id, actor_id=actor_id, trigger="admin",
+                session=session, transport=transport, mode=RunMode.LIVE, include_context=True,
+                queued_run_id=run_id,
+            )
+        except Exception as exc:
+            session.rollback()
+            run = session.get(PreviewRun, run_id, with_for_update=True)
+            if run and run.status in (RunStatus.QUEUED.value, RunStatus.RUNNING.value):
+                store.finish_run(
+                    session, run_id, status=RunStatus.FAILED, quality=QualityStatus.INSUFFICIENT,
+                    failure_code=FailureCode.PROVIDER_ERROR,
+                    failure_detail=f"경기 맥락 생성이 중단됐습니다 ({type(exc).__name__}).",
+                    actor_id=actor_id,
+                )
+                session.commit()
+
+
+def _bundle_job_status(session: Session, run: PreviewRun) -> BundlePreviewRunResponse:
+    from app.preview import preview_test_requests as requests
+    from app.preview.contracts import RunStatus
+
+    if run.status in (RunStatus.QUEUED.value, RunStatus.RUNNING.value, RunStatus.RETRY_WAIT.value):
+        return BundlePreviewRunResponse(
+            run_id=run.id, mode=run.mode, status=run.status, quality=run.quality,
+            bundle_id=None, bundle_hash=None, bundle_artifact_id=None, external_calls=0,
+            note="생성 결과를 저장하는 중입니다.",
+        )
+    return BundlePreviewRunResponse(**requests.replay_response(session, run.id))
+
+
+@router.get("/bundle-jobs/{run_id}", response_model=BundlePreviewRunResponse)
+def get_bundle_job(
+    run_id: UUID,
+    session: Session = Depends(get_db),
+    principal: PreviewPrincipal = Depends(require_preview_admin),
+) -> BundlePreviewRunResponse:
+    from app.preview.registry import CONTEXT_FORECAST_TRIAL_CONFIG
+
+    run = session.get(PreviewRun, run_id)
+    if run is None or run.config_version != CONTEXT_FORECAST_TRIAL_CONFIG:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    return _bundle_job_status(session, run)
 
 
 @router.post("/bundle-runs", response_model=BundlePreviewRunResponse)
@@ -2048,6 +2173,8 @@ def create_bundle_preview_run(
       경기에 쓰면 409다. 다른 관리자의 실행이나, 클라이언트가 label에 적은 요청 표기만으로
       만들어진 연결은 정상 재전달로 채택하지 않는다.
     """
+    if payload.include_context:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "맥락 시험은 /bundle-jobs로 접수하세요.")
     if payload.request_id is not None:
         return _run_with_request_id(payload, session=session, principal=principal)
     return _run_bundle_generation(payload, session=session, principal=principal)
@@ -2079,6 +2206,10 @@ def _run_with_request_id(
             )
             if existing is not None:
                 requests.ensure_same_fixture(existing, fixture_id=int(payload.fixture_id))
+                from app.preview.registry import CONTEXT_FORECAST_TRIAL_CONFIG
+
+                if (existing.config_version == CONTEXT_FORECAST_TRIAL_CONFIG) != payload.include_context:
+                    raise requests.RequestConflict("같은 request_id의 전망 형식이 다릅니다.")
                 replay = requests.replay_response(session, existing.id)
                 if replay is None:
                     raise HTTPException(
@@ -2168,6 +2299,7 @@ def _run_bundle_generation(
             reader=reader,
             label=label,
             mode=mode,
+            **({"include_context": True} if payload.include_context else {}),
         )
     except service.FixtureResolutionError as exc:
         raise HTTPException(

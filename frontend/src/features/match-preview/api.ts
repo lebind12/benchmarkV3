@@ -62,14 +62,20 @@ export const previewRunsApi = {
    */
   runBundle(
     fixtureId: number,
-    options: { requestId?: string } = {},
+    options: { requestId?: string; includeContext?: boolean } = {},
   ): Promise<ApiResult<BundlePreviewRunResponse>> {
     const body: Record<string, unknown> = { fixture_id: fixtureId, mode: 'live' }
     if (options.requestId) body.request_id = options.requestId
-    return previewRequest<BundlePreviewRunResponse>(`${BASE}/bundle-runs`, {
+    if (options.includeContext) body.include_context = true
+    const path = options.includeContext ? "bundle-jobs" : "bundle-runs"
+    return previewRequest<BundlePreviewRunResponse>(`${BASE}/${path}`, {
       method: 'POST',
       body: JSON.stringify(body),
     })
+  },
+
+  bundleJob(runId: string): Promise<ApiResult<BundlePreviewRunResponse>> {
+    return previewRequest<BundlePreviewRunResponse>(`${BASE}/bundle-jobs/${runId}`)
   },
 
   /** 저장된 실행 목록. 서버는 DB 행만 읽는다. */

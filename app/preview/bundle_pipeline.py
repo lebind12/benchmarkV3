@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import operator
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Annotated, Any, Mapping, Sequence, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.preview import (
@@ -57,7 +58,12 @@ from app.preview.contracts import (
 )
 from app.preview.modules import bundle_sections
 from app.preview.models import PreviewRun
-from app.preview.registry import get_section_workflow
+from app.preview.registry import (
+    CONTEXT_FORECAST_RELEASE_CONFIG,
+    CONTEXT_FORECAST_TRIAL_CONFIG,
+    CONTEXT_FORECAST_WORKFLOW,
+    get_section_workflow,
+)
 from app.preview.retry import (
     HTTP_OWNER_ODDS,
     BudgetLimits,
@@ -470,6 +476,10 @@ def _save_draft(
 
     workflow = get_section_workflow(draft.section_id)
     payload = draft.as_node_payload()
+    if draft.section_id == CONTEXT_FORECAST_WORKFLOW:
+        payload["manifest"] = [
+            entry.to_dict() for entry in version_manifest.constituents_for_workflow(draft.section_id)
+        ]
     module_id = draft.module_id or f"{draft.section_id}-writer"
     identity = _fixture_identity_for_run(session, run_id)
     execution = store.start_module_execution(
@@ -625,6 +635,11 @@ class _Plan:
     player_candidates: tuple[dict[str, Any], ...] = ()
     # 제공자 배당 읽기를 **실행당 1회**로 제한하는 표시. 없으면 제한하지 않는다.
     provider_odds_guard: Any = field(default=None)
+    include_context: bool = False
+
+    @property
+    def forecast_workflow(self) -> str:
+        return CONTEXT_FORECAST_WORKFLOW if self.include_context else bundle_contract.SECTION_AI_FORECAST
 
 
 # 작성 어댑터에 A가 **반드시** 넘기는 계약(검토 F1/F2). 이름을 조용히 빠뜨리지 않는다.
@@ -840,6 +855,10 @@ def _prepare_node(plan: _Plan):
                 actor_id=plan.actor_id,
                 now=plan.moment,
             )
+            if plan.include_context and plan.reader is not None and plan.moment < plan.identity.kickoff_at:
+                from app.preview.modules.context_forecast import prepare_context_snapshot
+
+                snapshot = prepare_context_snapshot(plan.reader, plan.identity, snapshot, plan.moment)
             session.commit()
             return {
                 "db_snapshot": snapshot.to_dict(),
@@ -926,6 +945,14 @@ def _discovery_node(group: str, plan: _Plan):
         home_team = db_home or plan.home_team
         away_team = db_away or plan.away_team
         db_context = plan.db_context or _db_context_text(snapshot_payload)
+        if group == discovery.GROUP_CONTEXT and isinstance(snapshot_payload, Mapping):
+            nearby = snapshot_payload.get("standings_neighbors") or ()
+            if nearby:
+                neighbors = "\n".join(
+                    f"- 인접 팀: {row['name']} {row['rank']}위, 승점 {row['points']} ({row['played']}경기)"
+                    for row in nearby
+                )
+                db_context = "\n".join(filter(None, [db_context, neighbors]))
         try:
             with plan.model_limiter if plan.model_limiter is not None else _nullcontext():
                 result = discovery.discover_candidates(
@@ -1000,6 +1027,8 @@ def _collection_node(plan: _Plan):
         stage = "input_restore"
         try:
             entries = [dict(item) for item in state.get("discovery") or ()]
+            if plan.include_context:
+                entries.sort(key=lambda item: item.get("group") != discovery.GROUP_CONTEXT)
             candidates: list[Any] = []
             groups: list[bundle_contract.DiscoveryGroup] = []
             for entry in entries:
@@ -1015,6 +1044,12 @@ def _collection_node(plan: _Plan):
                 if isinstance(snapshot_payload, Mapping)
                 else None
             )
+            if plan.include_context:
+                from app.preview.modules.context_forecast import competition_format_candidate
+
+                format_source = competition_format_candidate(snapshot)
+                if format_source:
+                    candidates.insert(0, format_source)
             # 배당 정규화에는 **실제 팀 이름**이 필요하다. 전달하지 않으면 파서가
             # `team_names_required`로 즉시 미채택해 배당 섹션이 항상 비어 버린다(검토 F9).
             snapshot_teams = [dict(item) for item in (state.get("db_snapshot") or {}).get("teams") or ()
@@ -1031,6 +1066,7 @@ def _collection_node(plan: _Plan):
                 budget=plan.budget,
                 http=plan.http,
                 now=plan.moment,
+                capture_clock=_now if plan.include_context and plan.mode is RunMode.LIVE else None,
                 team_id_space="internal",
                 db_snapshot=snapshot,
                 discovery_groups=tuple(groups),
@@ -1343,7 +1379,7 @@ def _forecast_node(plan: _Plan):
             return {
                 "sections": [
                     {
-                        "section_id": bundle_contract.SECTION_AI_FORECAST,
+                        "section_id": plan.forecast_workflow,
                         "result_id": None,
                         "status": "skipped",
                         "quality": QualityStatus.INSUFFICIENT.value,
@@ -1378,7 +1414,7 @@ def _forecast_node(plan: _Plan):
             return {
                 "sections": [
                     {
-                        "section_id": bundle_contract.SECTION_AI_FORECAST,
+                        "section_id": plan.forecast_workflow,
                         "result_id": None,
                         "status": "skipped",
                         "quality": QualityStatus.INSUFFICIENT.value,
@@ -1394,7 +1430,11 @@ def _forecast_node(plan: _Plan):
         session = _branch_session(plan)
         try:
             with plan.model_limiter if plan.model_limiter is not None else _nullcontext():
-                draft = _call_bundle_builder(
+                builder = _call_bundle_builder
+                if plan.include_context:
+                    from app.preview.modules.context_forecast import build_context_forecast
+                    builder = build_context_forecast
+                draft = builder(
                     section_id=bundle_contract.SECTION_AI_FORECAST,
                     bundle=bundle,
                     transport=plan.transport,
@@ -1418,7 +1458,7 @@ def _forecast_node(plan: _Plan):
             return {
                 "sections": [
                     {
-                        "section_id": bundle_contract.SECTION_AI_FORECAST,
+                        "section_id": plan.forecast_workflow,
                         "result_id": str(result_id),
                         "status": "saved",
                         "quality": draft.quality.value,
@@ -1444,7 +1484,7 @@ def _forecast_node(plan: _Plan):
             return {
                 "sections": [
                     {
-                        "section_id": bundle_contract.SECTION_AI_FORECAST,
+                        "section_id": plan.forecast_workflow,
                         "result_id": None,
                         "status": "failed",
                         "quality": QualityStatus.INSUFFICIENT.value,
@@ -1524,7 +1564,7 @@ def _finalize_node(plan: _Plan):
             # 예상 스코어까지 있어야 한다(검토 F4). 스코어가 없으면 정상 완료가 아니다.
             forecast_score_present = False
             for entry in entries:
-                if str(entry.get("section_id")) != bundle_contract.SECTION_AI_FORECAST:
+                if str(entry.get("section_id")) != plan.forecast_workflow:
                     continue
                 structured = entry.get("structured") or {}
                 forecast = structured.get("forecast") if isinstance(structured, Mapping) else None
@@ -1534,7 +1574,7 @@ def _finalize_node(plan: _Plan):
             required_missing = [
                 section_id
                 for section_id in (
-                    bundle_contract.SECTION_AI_FORECAST,
+                    plan.forecast_workflow,
                     bundle_contract.SECTION_PLAYERS,
                 )
                 if section_id not in section_result_ids
@@ -1542,13 +1582,13 @@ def _finalize_node(plan: _Plan):
                 or section_quality.get(section_id) != QualityStatus.READY.value
             ]
             if (
-                bundle_contract.SECTION_AI_FORECAST in section_result_ids
-                and bundle_contract.SECTION_AI_FORECAST not in required_missing
+                plan.forecast_workflow in section_result_ids
+                and plan.forecast_workflow not in required_missing
                 and not forecast_score_present
             ):
                 # 본문은 있어도 예상 스코어가 없으면 필수 요건 미충족이다.
-                required_missing.append(bundle_contract.SECTION_AI_FORECAST)
-                section_unavailable[bundle_contract.SECTION_AI_FORECAST] = (
+                required_missing.append(plan.forecast_workflow)
+                section_unavailable[plan.forecast_workflow] = (
                     "AI 예상 스코어가 없어 필수 요건을 충족하지 못했습니다."
                 )
             unavailable_reason = (
@@ -1641,6 +1681,7 @@ _SECTION_ORDER: Mapping[str, int] = {
     bundle_contract.SECTION_OUTLOOK: 2,
     bundle_contract.SECTION_ODDS: 3,
     bundle_contract.SECTION_AI_FORECAST: 4,
+    CONTEXT_FORECAST_WORKFLOW: 4,
 }
 
 # 섹션 갈래가 예외로 끝났을 때 실행 기록에 남기는 **전체 섹션 실행** 라벨. 이 경계의
@@ -1655,6 +1696,7 @@ _MODEL_SECTIONS: frozenset[str] = frozenset(
         bundle_contract.SECTION_AVAILABILITY,
         bundle_contract.SECTION_OUTLOOK,
         bundle_contract.SECTION_AI_FORECAST,
+        CONTEXT_FORECAST_WORKFLOW,
     }
 )
 
@@ -1675,8 +1717,9 @@ def build_bundle_graph(*, plan: _Plan, checkpointer: Any | None = None):
     """
     graph: StateGraph = StateGraph(_GraphState)
 
+    groups = (*_DISCOVERY_GROUPS, discovery.GROUP_CONTEXT) if plan.include_context else _DISCOVERY_GROUPS
     graph.add_node("D0", _prepare_node(plan))
-    for group in _DISCOVERY_GROUPS:
+    for group in groups:
         graph.add_node(f"discovery_{group}", _discovery_node(group, plan))
     graph.add_node("collection", _collection_node(plan))
     for section_id in _WRITER_SECTIONS:
@@ -1685,7 +1728,7 @@ def build_bundle_graph(*, plan: _Plan, checkpointer: Any | None = None):
     graph.add_node("finalize", _finalize_node(plan))
 
     graph.add_edge(START, "D0")
-    for group in _DISCOVERY_GROUPS:
+    for group in groups:
         graph.add_edge("D0", f"discovery_{group}")
         graph.add_edge(f"discovery_{group}", "collection")
     for section_id in _WRITER_SECTIONS:
@@ -1733,7 +1776,10 @@ def run_bundle_pipeline(
     module_send_cap: int | None = None,
     prior_module_usage: Mapping[str, int] | None = None,
     trial_set_id: str | None = None,
-) -> BundlePipelineOutcome:
+    include_context: bool = False,
+    context_approved: bool = False,
+    queued_run_id: uuid.UUID | None = None,
+) -> BundlePipelineOutcome | None:
     """정보 원문 묶음 기반 전체 프리뷰를 **LangGraph 그래프**로 한 번 실행한다.
 
     `module_send_cap`이 주어지면 **모듈(logical_call_id)별 실제 전송**을 그 수로 제한한다.
@@ -1746,26 +1792,50 @@ def run_bundle_pipeline(
     moment = now or _now()
     run_mode = mode or getattr(transport, "mode", RunMode.MOCK)
     budget_limits = limits or BudgetLimits()
+    config_version = BUNDLE_PIPELINE_VERSION
+    private_trial = include_context and not context_approved
+    if include_context:
+        budget_limits = replace(budget_limits, normal_model_calls=7)
+        config_version = CONTEXT_FORECAST_TRIAL_CONFIG if private_trial else CONTEXT_FORECAST_RELEASE_CONFIG
+        if context_approved:
+            from app.preview.approvals import section_approval_status
+
+            if not section_approval_status(session, CONTEXT_FORECAST_WORKFLOW).approved:
+                raise ValueError("경기 맥락 전망의 현재 버전이 승인되지 않았습니다.")
     identity = FixtureIdentity.from_dict(dict(fixture))
-    run_id = uuid.uuid4()
+    run_id = queued_run_id or uuid.uuid4()
 
     context = ExecutionContext(
         run_id=run_id,
-        operation_kind=OperationKind.PREVIEW,
+        # Keep trials private even for the already-deployed reader, which excludes module work.
+        operation_kind=OperationKind.MODULE if private_trial else OperationKind.PREVIEW,
         environment=Environment.DEV,
         mode=run_mode,
         actor_id=actor_id,
-        config_version=BUNDLE_PIPELINE_VERSION,
+        config_version=config_version,
         limits=budget_limits.execution_limits(),
     )
-    store.store_run(
-        session,
-        context,
-        fixture=identity,
-        fixture_label=f"fixture {identity.fixture_id}",
-        label=_with_trial_tag(label or f"정보 원문 프리뷰 · {run_mode.value}", trial_set_id),
-        status=RunStatus.RUNNING,
-    )
+    if queued_run_id is None:
+        store.store_run(
+            session,
+            context,
+            fixture=identity,
+            fixture_label=f"{home_team} vs {away_team}" if include_context and home_team and away_team else f"fixture {identity.fixture_id}",
+            label=_with_trial_tag(label or f"정보 원문 프리뷰 · {run_mode.value}", trial_set_id),
+            status=RunStatus.RUNNING,
+        )
+    else:
+        filters = (
+            PreviewRun.id == run_id, PreviewRun.status == RunStatus.QUEUED.value,
+            PreviewRun.actor_id == actor_id, PreviewRun.fixture_id == identity.fixture_id,
+            PreviewRun.config_version == config_version, PreviewRun.cancelled_at.is_(None),
+        )
+        claimed = session.execute(
+            update(PreviewRun).where(*filters).values(status=RunStatus.RUNNING.value, started_at=moment)
+        )
+        if claimed.rowcount != 1:
+            session.rollback()
+            return None
     session.commit()
 
     # 예산의 **단일 소유자**는 이 생성 경로다. 사용자 확정 정책(모든 논리 모듈에
@@ -1778,7 +1848,7 @@ def run_bundle_pipeline(
             " 다릅니다. 호출자가 상한을 다시 정하지 않습니다."
         )
     budget = RunBudget.for_generation(
-        bundle_logical_call_ids(),
+        bundle_logical_call_ids(include_context=include_context),
         budget_limits,
         prior_module_usage=prior_module_usage,
         now=moment,
@@ -1810,6 +1880,7 @@ def run_bundle_pipeline(
         provider_odds_guard=_new_provider_odds_guard(),
         league=league,
         db_context=db_context,
+        include_context=include_context,
         model_limiter=ConcurrencyLimiter(
             budget_limits.model_concurrency, label="모델"
         ),
@@ -2202,7 +2273,7 @@ def _with_trial_tag(label: str, trial_set_id: str | None) -> str:
 # 값은 `retry.MODULE_SEND_CAP`이 소유한다(위 import). 여기서 다시 정의하지 않는다.
 
 
-def bundle_logical_call_ids() -> tuple[str, ...]:
+def bundle_logical_call_ids(*, include_context: bool = False) -> tuple[str, ...]:
     """한 생성 실행이 실제로 실행하는 논리 모듈 id 목록.
 
     조사 2(discovery_people·discovery_outlook) + 작성 3(players·availability·outlook)
@@ -2217,7 +2288,8 @@ def bundle_logical_call_ids() -> tuple[str, ...]:
         for call_id in sections_module.LOGICAL_CALL_IDS.values()
         if call_id is not None
     ]
-    return tuple(discovery_module.LOGICAL_CALL_IDS.values()) + tuple(section_calls)
+    groups = (*_DISCOVERY_GROUPS, discovery_module.GROUP_CONTEXT) if include_context else _DISCOVERY_GROUPS
+    return tuple(discovery_module.LOGICAL_CALL_IDS[group] for group in groups) + tuple(section_calls)
 
 
 def trial_module_usage(

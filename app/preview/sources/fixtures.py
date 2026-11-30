@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from sqlalchemy import text
@@ -386,6 +386,74 @@ class StoredFixtureReader:
         return self._rows(
             statement,
             {"league_id": league_id, "season": season, "limit": max(1, min(limit, 100))},
+        )
+
+    def standings_at_cutoff(self, *, league_id: int, season: int, cutoff: datetime):
+        return self._rows(
+            """SELECT s.team_id, t.name, s.group_name, s.rank, s.points, s.played, s.updated_at
+               FROM public.standings s JOIN public.team t ON t.id = s.team_id
+               WHERE s.league_id = :league_id AND s.season_year = :season AND s.updated_at <= :cutoff
+               ORDER BY s.group_name, s.rank, s.team_id""",
+            {"league_id": league_id, "season": season, "cutoff": cutoff},
+        )
+
+    def korean_team_names(self, team_ids: set[int]) -> dict[int, str]:
+        if not team_ids or not self._rows(
+            "SELECT has_table_privilege(to_regclass('public.team_translation'), 'SELECT') AS allowed", {}
+        )[0]["allowed"]:
+            return {}
+        return {
+            row["team_id"]: row["name_ko"] for row in self._rows(
+                """SELECT team_id, name_ko FROM public.team_translation
+                   WHERE team_id = ANY(:team_ids) AND name_ko IS NOT NULL""",
+                {"team_ids": sorted(team_ids)},
+            )
+        }
+
+    def fixture_round(self, fixture_id: int, *, cutoff: datetime) -> str | None:
+        rows = self._rows(
+            "SELECT round FROM public.fixture WHERE external_id = :fixture_id AND updated_at <= :cutoff",
+            {"fixture_id": fixture_id, "cutoff": cutoff},
+        )
+        return rows[0]["round"] if rows else None
+
+    def competition_info(self, league_id: int) -> Mapping[str, Any]:
+        rows = self._rows(
+            "SELECT type, name, country_name FROM public.league WHERE id = :league_id",
+            {"league_id": league_id},
+        )
+        return rows[0] if rows else {}
+
+    def recent_completed_competition_results(
+        self, fixture: FixtureIdentity, *, cutoff: datetime, include_knockouts: bool
+    ) -> list[Mapping[str, Any]]:
+        """같은 대회·시즌 완료 경기의 정규시간 점수와 별도 승부차기 점수."""
+        return self._rows(
+            f"""
+            SELECT subject.team_id, recent.*
+            FROM (VALUES (:home_team_id, 0), (:away_team_id, 1)) AS subject(team_id, side)
+            CROSS JOIN LATERAL (
+                SELECT f.external_id AS fixture_id, f.league_id, f.season_year AS season,
+                       f.home_team_id, ht.name AS home_team, f.away_team_id, at.name AS away_team,
+                       f.kickoff_at, f.updated_at, f.status_short,
+                       f.score_ft_home AS home_goals, f.score_ft_away AS away_goals,
+                       f.score_pen_home AS home_penalties, f.score_pen_away AS away_penalties
+                {_FIXTURE_FROM}
+                WHERE f.league_id = :league_id AND f.season_year = :season
+                  AND f.external_id <> :fixture_id
+                  AND (f.status_short = 'FT' OR (:include_knockouts AND f.status_short IN ('AET', 'PEN')))
+                  AND f.kickoff_at <= :last_kickoff AND f.updated_at <= :cutoff
+                  AND f.score_ft_home >= 0 AND f.score_ft_away >= 0
+                  AND subject.team_id IN (f.home_team_id, f.away_team_id)
+                ORDER BY f.kickoff_at DESC, f.external_id DESC
+                LIMIT 3
+            ) AS recent
+            ORDER BY subject.side, recent.kickoff_at DESC, recent.fixture_id DESC
+            """,
+            {
+                **fixture.to_dict(), "cutoff": cutoff, "include_knockouts": include_knockouts,
+                "last_kickoff": min(cutoff, fixture.kickoff_at) - timedelta(hours=3),
+            },
         )
 
 

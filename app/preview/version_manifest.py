@@ -22,7 +22,12 @@ from app.preview.contracts import (
     SECTION_RESULT_CONTRACT_VERSION,
     ConstituentVersion,
 )
-from app.preview.registry import get_section_workflow
+from app.preview.registry import CONTEXT_FORECAST_WORKFLOW, get_section_workflow
+
+CONTEXT_WRITER_PROMPT = "context-forecast-prompt-8"
+CONTEXT_WRITER_IMPLEMENTATION = "context-forecast-writer-9"
+CONTEXT_DISCOVERY_PROMPT = "discovery_context/v4"
+CONTEXT_COLLECTION_IMPLEMENTATION = "context-collection-7"
 
 __all__ = [
     "BUNDLE_WORKFLOW_IDS",
@@ -178,6 +183,13 @@ def constituents_for_workflow(workflow_id: str) -> tuple[ConstituentVersion, ...
             )
         )
 
+    if workflow_id == CONTEXT_FORECAST_WORKFLOW:
+        entries = [entry for entry in entries if entry.module_id != "S1"]
+        entries.extend((
+            ConstituentVersion("S1", CONTEXT_WRITER_PROMPT, CONTEXT_WRITER_IMPLEMENTATION, SECTION_RESULT_CONTRACT_VERSION),
+            ConstituentVersion("discovery_context", CONTEXT_DISCOVERY_PROMPT, "context-discovery-1", CONTRACT_VERSION),
+            ConstituentVersion("context_collection", "", CONTEXT_COLLECTION_IMPLEMENTATION, CONTRACT_VERSION),
+        ))
     compose_prompt, compose_impl = _compose_manifest(workflow.workflow_id)
     entries.append(
         ConstituentVersion(

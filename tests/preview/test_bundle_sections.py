@@ -696,3 +696,303 @@ def test_outlook_empty_forecasts_from_successful_response_are_distinguished():
     reason = draft.unavailable_reason or ""
     assert "채택 가능한 외부 매체 전망 항목이 없어" in reason, reason
     assert "호출이 성공하지 않아" not in reason, reason
+
+
+def test_context_article_uses_capture_and_publication_separately():
+    from dataclasses import replace
+    from datetime import timedelta
+    from app.preview.modules.context_forecast import _records
+
+    bundle = _bundle()
+    source = replace(bundle.sources[-1], discovery_group=bundle_contract.DISCOVERY_GROUP_CONTEXT)
+    kickoff = FIXED_NOW + timedelta(hours=4)
+    before = replace(source, published_at=FIXED_NOW - timedelta(hours=1))
+    after = replace(source, modified_at=kickoff + timedelta(hours=1))
+    late_capture = replace(source, captured_at=kickoff + timedelta(hours=1))
+    assert _records(replace(bundle, sources=(before,)), FIXED_NOW, kickoff)[0]
+    assert not _records(replace(bundle, sources=(after, late_capture)), FIXED_NOW, kickoff)[0]
+
+    later_capture = FIXED_NOW + timedelta(minutes=1)
+    capture_cutoff = FIXED_NOW + timedelta(minutes=2)
+    later_change = FIXED_NOW + timedelta(seconds=1)
+    unknown_recent = replace(source, captured_at=later_capture)
+    finished = replace(bundle, as_of=FIXED_NOW, article_capture_cutoff_at=capture_cutoff)
+    assert _records(replace(finished, sources=(unknown_recent,)), FIXED_NOW, kickoff)[0]
+    assert not _records(replace(bundle, as_of=FIXED_NOW, sources=(unknown_recent,)), capture_cutoff, kickoff)[0]
+    assert not _records(replace(finished, sources=(replace(unknown_recent, modified_at=later_change),)), FIXED_NOW, kickoff)[0]
+    assert not _records(replace(finished, sources=(replace(source, captured_at=kickoff),)), FIXED_NOW, kickoff)[0]
+
+
+def test_cup_forecast_uses_regulation_scores_and_omits_conflicting_schedule():
+    from dataclasses import replace
+    from datetime import timedelta
+    from unittest.mock import Mock
+    from app.preview.modules.context_forecast import build_context_forecast, prepare_context_snapshot
+    from app.preview.contracts import FixtureIdentity
+
+    bundle = _bundle()
+    snapshot = replace(bundle.db_snapshot, teams=(
+        {"team_id": 13, "name": "City"},
+        {"team_id": 4, "name": "Fulham"},
+    ))
+    prior = FIXED_NOW - timedelta(days=7)
+    row = {
+        "fixture_id": 246, "team_id": 13, "home_team_id": 13, "away_team_id": 8,
+        "home_team": "City", "away_team": "Spurs", "kickoff_at": prior,
+        "updated_at": prior + timedelta(hours=3), "home_goals": 1, "away_goals": 1,
+        "home_penalties": 6, "away_penalties": 5, "status_short": "PEN",
+    }
+    reader = Mock()
+    reader.competition_info.return_value = {"type": "Cup", "name": "Cup", "country_name": "England"}
+    reader.fixture_round.return_value = "Quarter-finals"
+    reader.korean_team_names.return_value = {}
+    reader.recent_completed_competition_results.return_value = [row, {
+        **row, "fixture_id": 247, "team_id": 4, "home_team_id": 8, "away_team_id": 4,
+        "home_team": "Spurs", "away_team": "Fulham", "home_goals": 0, "away_goals": 3,
+        "home_penalties": None, "away_penalties": None, "status_short": "FT",
+    }]
+    fixture = FixtureIdentity.from_dict(FIXTURE)
+    saved = prepare_context_snapshot(reader, fixture, snapshot, FIXED_NOW)
+    reader.recent_completed_competition_results.assert_called_once_with(
+        fixture, cutoff=FIXED_NOW, include_knockouts=True,
+    )
+    assert [row["fixture_id"] for row in saved.recent_matches] == [246, 247]
+    assert saved.recent_matches[0]["home_penalties"] == 6
+    source = replace(
+        bundle.sources[-1], discovery_group=bundle_contract.DISCOVERY_GROUP_CONTEXT,
+        passages=(
+            replace(bundle.sources[-1].passages[0], text="City host Fulham in the quarter-final."),
+            replace(bundle.sources[-1].passages[0], passage_id="src:media#p2",
+                    text="The tie will take place on Sunday November 22 with an 8pm GMT kick-off."),
+        ),
+    )
+    answer = {
+        "one_liner_claim": {"text": "이번 경기는 11월 22일 열린다.", "evidence_id": "src:media#p1",
+                            "quote": "quarter-final"},
+        "context_claims": [
+            {"text": "컵 8강에서 두 팀이 만납니다.", "evidence_id": "src:media#p1", "quote": "quarter-final"},
+            {"text": "이번 경기는 단판입니다.", "evidence_id": "src:media#p1", "quote": "quarter-final"},
+        ],
+        "score_evidence_claims": [
+            {"text": "홈 팀의 최근 컵 1득점을 고려했습니다.", "evidence_id": "recent-home",
+             "quote": "1득점 1실점"},
+            {"text": "원정 팀의 최근 컵 3득점을 고려했습니다.", "evidence_id": "recent-away",
+             "quote": "3득점 0실점"},
+        ],
+        "outlook_paragraphs": [
+            {"text": "원정팀의 공격이 더 꾸준할 것으로 전망합니다.", "evidence_ids": ["recent-home", "recent-away"]},
+            {"text": "홈 팀의 최근 컵 1득점을 고려했습니다.", "evidence_ids": ["recent-home"]},
+        ],
+        "predicted_score": {"home": 1, "away": 2},
+    }
+    transport = _scripted_transport([_json_response(answer)])
+    draft = build_context_forecast(
+        section_id="section_ai_forecast_context",
+        bundle=replace(bundle, db_snapshot=saved, sources=(source,)),
+        transport=transport, context=_context(),
+        budget=RunBudget.for_generation(("section_ai_forecast",), now=FIXED_NOW),
+        session=None, upstream={}, fixture_names={}, resolver=None, now=FIXED_NOW,
+    )
+
+    assert draft.quality == QualityStatus.INSUFFICIENT
+    assert "진출 조건" in draft.unavailable_reason
+    assert "두 팀이 만납니다" in draft.body and "단판" not in draft.body
+    assert draft.structured["forecast"]["score"] == "1-2"
+    assert "11월 22일" not in draft.body
+    assert draft.structured["context_card"]["context"][0]["quote"] == "quarter-final"
+    assert draft.structured["context_card"]["reasons"][0]["source"]["matches"][0]["home_score"] == 1
+    assert len(draft.sources) == 3
+    assert draft.structured["context_card"]["version"] == "context-card-2"
+    assert draft.structured["context_card"]["outlook"] == [
+        {"text": "원정팀의 공격이 더 꾸준할 것으로 전망합니다.", "evidence_numbers": [1, 2]},
+    ]
+    assert draft.body.count("홈 팀의 최근 컵 1득점을 고려했습니다.") == 1
+
+
+def test_context_rejects_a_question_presented_as_a_fact_and_uses_official_cup_format():
+    from dataclasses import replace
+    from app.preview.modules.context_forecast import _claim, _competition_format, competition_format_candidate
+
+    source = {"kind": "article", "label": "Editorial"}
+    assert _claim(
+        {"text": "리버풀이 우승 후보로 부상했습니다.", "evidence_id": "editorial", "quote": "favourites to win"},
+        {"editorial": ("Are Liverpool now favourites to win the Carabao Cup?", source)},
+    ) is None
+    bundle = _bundle()
+    snapshot = replace(bundle.db_snapshot, fixture={
+        **FIXTURE, "competition_type": "Cup", "competition_name": "League Cup",
+        "competition_country": "England", "round": "Quarter-finals",
+    })
+    candidate = competition_format_candidate(snapshot)
+    bundle = replace(bundle, db_snapshot=snapshot)
+    phrase = "a straight knock-out format across seven rounds, with the semi-finals being played over two legs"
+    assert _competition_format(bundle, {"rules": (phrase, {"kind":"article", "url": "https://supporter.test/"})}) is None
+    verified = _competition_format(bundle, {"rules": (phrase, {"kind":"article", "url": candidate.requested_url})})
+    assert verified["text"] == "카라바오컵 8강은 단판이며, 승자가 준결승에 진출합니다."
+    assert verified["evidence_id"] == "rules"
+    generic = _competition_format(bundle, {
+        "draw": (
+            "The winners of the quarter-final ties will advance to the semi-finals.",
+            {"kind": "article", "url": "https://other-source.test/draw"},
+        )
+    })
+    assert generic["text"] == "이번 8강의 승자는 준결승에 진출합니다."
+    assert "단판" not in generic["text"]
+
+
+def test_context_prefers_model_selected_reunion_to_optional_verified_cup_format(monkeypatch):
+    from dataclasses import replace
+    from app.preview.modules import context_forecast
+
+    bundle = _bundle()
+    snapshot = replace(bundle.db_snapshot, fixture={**bundle.fixture, "competition_type": "Cup"})
+    note = {
+        "text": "컵 8강은 단판이며, 승자가 준결승에 진출합니다.",
+        "source": {"kind": "article", "label": "대회 안내", "url": "https://example.test/rules"},
+        "evidence_id": "rules", "quote": "the winners advance to the semi-finals",
+    }
+    evidence = {
+        "rules": (note["quote"], note["source"]),
+        "coach": ("The coach returns to face the club he used to lead.",
+                  {"kind": "article", "label": "감독 기사", "url": "https://example.test/coach"}),
+    }
+    monkeypatch.setattr(context_forecast, "_records", lambda *_: (evidence, []))
+    monkeypatch.setattr(context_forecast, "_competition_format", lambda *_: note)
+    answer = {
+        "context_topic": "reunion",
+        "context_claims": [
+            {"text": "감독이 친정팀을 상대로 다시 만납니다.", "evidence_id": "coach", "quote": "the club he used to lead"},
+            {"text": "승자는 준결승에 진출합니다.", "evidence_id": "rules", "quote": "the winners advance to the semi-finals"},
+        ],
+    }
+    draft = context_forecast.build_context_forecast(
+        section_id="section_ai_forecast_context", bundle=replace(bundle, db_snapshot=snapshot),
+        transport=_scripted_transport([_json_response(answer)]), context=_context(),
+        budget=RunBudget.for_generation(("section_ai_forecast",), now=FIXED_NOW),
+        session=None, upstream={}, fixture_names={}, resolver=None, now=FIXED_NOW,
+    )
+    card = draft.structured["context_card"]
+    assert card["context_topic"] == "reunion"
+    assert [item["evidence_id"] for item in card["context"]] == ["coach", "rules"]
+
+
+def test_context_keeps_four_sourced_claims_and_drops_unsupported_numeric_clause(monkeypatch):
+    from app.preview.modules import context_forecast
+    from app.preview.section_structured import structured_from_payload
+
+    source = {"kind": "article", "label": "경기 자료", "url": "https://example.test/report"}
+    paragraphs = {
+        "first": "Both sides are still looking for a change in momentum.",
+        "second": "The run covers 5 league matches.",
+        "third": "Both managers highlighted the importance of the result.",
+        "fourth": "The hosts have used 3 different captains this season.",
+        "fifth": "The visitor has one extra match to play.",
+    }
+    monkeypatch.setattr(context_forecast, "_records", lambda *_: ({
+        key: (quote, source) for key, quote in paragraphs.items()
+    }, []))
+    texts = [
+        "두 팀 모두 반등이 필요한 경기입니다.",
+        "지금까지 리그 5경기를 치렀습니다.",
+        "두 감독이 이번 결과의 중요성을 강조했습니다.",
+        "홈팀은 이번 시즌 주장을 3명 기용했습니다.",
+        "원정팀은 1경기를 더 치러야 합니다.",
+    ]
+    def render(fourth):
+        answer = {"context_claims": [
+            {"text": text, "evidence_id": key, "quote": quote}
+            for text, (key, quote) in zip([*texts[:3], fourth, texts[4]], paragraphs.items())
+        ]}
+        draft = context_forecast.build_context_forecast(
+            section_id="section_ai_forecast_context", bundle=_bundle(),
+            transport=_scripted_transport([_json_response(answer)]), context=_context(),
+            budget=RunBudget.for_generation(("section_ai_forecast",), now=FIXED_NOW),
+            session=None, upstream={}, fixture_names={}, resolver=None, now=FIXED_NOW,
+        )
+        return structured_from_payload({"structured": draft.structured},
+                                       workflow_id="section_ai_forecast_context")["forecast"]["context_card"]["context"]
+
+    assert [row["text"] for row in render(texts[3])] == texts[:4]
+    assert [row["text"] for row in render(texts[3] + " 원정팀과 승점 9점 차이입니다.")] == texts[:3]
+
+
+def test_context_keeps_supported_cup_outlook_when_an_adjacent_sentence_mentions_progression(monkeypatch):
+    from dataclasses import replace
+    from app.preview.modules import context_forecast
+
+    bundle = _bundle()
+    snapshot = replace(bundle.db_snapshot, fixture={**bundle.fixture, "competition_type": "Cup"})
+    article = {"kind": "article", "label": "Official", "url": "https://example.test/"}
+    result = {"kind": "results", "label": "정규시간 기록", "matches": []}
+    monkeypatch.setattr(context_forecast, "_records", lambda *_: ({
+        "next-match": ("Anfield Next Match - 19:30 Wed 2 Dec Sunderland", article),
+        "recent-away": ("원정팀 최근 컵 2경기 정규시간 7득점 0실점", result),
+    }, []))
+    answer = {
+        "one_liner_claim": {"text": "이번 경기 이후 선덜랜드와 다음 홈 경기를 치릅니다.",
+                            "evidence_id": "next-match", "quote": "Anfield Next Match"},
+        "outlook_paragraphs": [{"text": "홈팀은 준결승 진출을 노립니다. 원정팀의 공격이 더 꾸준할 전망입니다.",
+                                "evidence_ids": ["recent-away"]}],
+        "score_evidence_claims": [{"text": "원정팀이 최근 2경기에서 7득점했습니다.",
+                                   "evidence_id": "recent-away", "quote": "7득점 0실점"}],
+        "predicted_score": {"home": 1, "away": 2},
+    }
+    draft = context_forecast.build_context_forecast(
+        section_id="section_ai_forecast_context", bundle=replace(bundle, db_snapshot=snapshot),
+        transport=_scripted_transport([_json_response(answer)]), context=_context(),
+        budget=RunBudget.for_generation(("section_ai_forecast",), now=FIXED_NOW),
+        session=None, upstream={}, fixture_names={}, resolver=None, now=FIXED_NOW,
+    )
+    card = draft.structured["context_card"]
+    assert card["outlook"] == [{"text": "원정팀의 공격이 더 꾸준할 전망입니다.", "evidence_numbers": [1]}]
+    assert card["one_liner"] is None
+
+
+def test_context_keeps_spelled_numbers_only_in_matching_claim_scope(monkeypatch):
+    from app.preview.modules import context_forecast
+
+    source = {"kind": "article", "label": "Match report", "url": "https://example.test/report"}
+    evidence = {
+        "rank": ("City missed the chance to move into second place in the Premier League table.", source),
+        "players": ("Spurs won 2-0 at ten-man Fulham on Sunday.", source),
+    }
+    monkeypatch.setattr(context_forecast, "_records", lambda *_: (evidence, []))
+    texts = [
+        ("rank", "City는 2위로 올라설 기회를 놓쳤습니다."),
+        ("players", "Spurs가 10명이 싸운 Fulham을 2-0으로 이겼습니다."),
+        ("rank", "City는 현재 2위입니다."),
+        ("players", "10명이 싸운 City가 Fulham을 이겼습니다."),
+    ]
+    answer = {"context_claims": [
+        {"text": text, "evidence_id": key, "quote": evidence[key][0]} for key, text in texts
+    ]}
+    draft = context_forecast.build_context_forecast(
+        section_id="section_ai_forecast_context", bundle=_bundle(),
+        transport=_scripted_transport([_json_response(answer)]), context=_context(),
+        budget=RunBudget.for_generation(("section_ai_forecast",), now=FIXED_NOW),
+        session=None, upstream={}, fixture_names={"home_team": "City", "away_team": "Fulham"},
+        resolver=None, now=FIXED_NOW,
+    )
+    assert [item["text"] for item in draft.structured["context_card"]["context"]] == [
+        texts[0][1], texts[1][1],
+    ]
+
+
+def test_context_keeps_confirmed_absence_but_excludes_projected_absence():
+    from dataclasses import replace
+    from datetime import timedelta
+    from app.preview.modules.context_forecast import _records
+
+    bundle = _bundle()
+    source = bundle.sources[-1]
+    candidate = source.passages[0]
+    projected = replace(candidate, passage_id="projected",
+                        text="The player is set to join his teammates on the sidelines after going off injured.")
+    confirmed = replace(candidate, passage_id="confirmed",
+                        text="The club confirmed the player is ruled out for the fixture through injury.")
+    story = replace(source, discovery_group=bundle_contract.DISCOVERY_GROUP_CONTEXT,
+                    passages=(projected, confirmed))
+    records, _ = _records(replace(bundle, sources=(story,)), FIXED_NOW, FIXED_NOW + timedelta(hours=4))
+
+    assert "confirmed" in records
+    assert "projected" not in records

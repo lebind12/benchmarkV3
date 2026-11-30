@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ContextForecastCard from './ContextForecastCard.vue'
 /**
  * 저장된 프리뷰 **본문** (확정 목업 MatchPreviewBody의 실제 데이터 버전).
  *
@@ -110,6 +111,7 @@ const CARD_SECTIONS = new Set([
   'section_outlook',
   'section_odds',
   'section_ai_forecast',
+  'section_ai_forecast_context',
 ])
 
 /**
@@ -148,7 +150,8 @@ const cardLeftovers = computed(() => {
     out.push({ id, title: section.title, blocks: bodyBlocks(section.body) })
   }
   push('section_players', view.value.players.length > 0)
-  push('section_ai_forecast', hasForecast.value)
+  push('section_ai_forecast', hasForecast.value || Boolean(view.value.contextForecast))
+  push('section_ai_forecast_context', Boolean(view.value.contextForecast))
   push('section_availability', view.value.injuries.length > 0)
   push('section_outlook', view.value.media.length > 0)
   push('section_odds', view.value.odds.length > 0)
@@ -185,7 +188,9 @@ const tintOf = (column: 0 | 1) => (column === 0 ? 'home' : 'away')
     </header>
 
     <!-- AI 경기 전망: 본문 2/3 + 점수 1/3, 근거는 본문 아래 별도 큰 글씨 -->
-    <section v-if="hasForecast" class="mpv-section" aria-labelledby="mpv-forecast-title">
+    <ContextForecastCard v-if="view.contextForecast" :forecast="view.contextForecast"
+      :home="view.fixture.home" :away="view.fixture.away" />
+    <section v-else-if="hasForecast" class="mpv-section" aria-labelledby="mpv-forecast-title">
       <h2 id="mpv-forecast-title" class="mpv-section__title">AI 경기 전망</h2>
       <div class="mpv-analysis">
         <div class="mpv-analysis__body">

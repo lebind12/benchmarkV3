@@ -1519,3 +1519,16 @@ def test_provider_odds_uses_its_own_share_after_articles_are_exhausted():
     # 배당 요청이 실제로 나갔고(막히지 않았고) 자기 몫에서 차감됐다.
     assert sent_calls == [1557474]
     assert budget.http_owner_used(HTTP_OWNER_ODDS) == 1
+
+
+def test_context_opt_in_adds_parallel_discovery_with_own_call_without_changing_default():
+    from types import SimpleNamespace
+
+    base = bundle_pipeline.bundle_logical_call_ids()
+    trial = bundle_pipeline.bundle_logical_call_ids(include_context=True)
+    assert len(base) == 6 and len(trial) == 7
+    assert set(trial) - set(base) == {"discovery_context"}
+    graph = bundle_pipeline.build_bundle_graph(plan=SimpleNamespace(include_context=True)).get_graph()
+    assert {edge.target for edge in graph.edges if edge.source == "D0"} == {
+        "discovery_people", "discovery_outlook", "discovery_context",
+    }

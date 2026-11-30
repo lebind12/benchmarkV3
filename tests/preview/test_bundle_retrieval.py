@@ -867,3 +867,38 @@ def test_article_collection_caps_at_its_share_and_leaves_odds_share():
     assert budget.http_remaining(HTTP_OWNER_ODDS) == HTTP_LOCAL_SHARE
     allowed, reason = budget.http_charge(HTTP_OWNER_ODDS, now=FIXED_NOW)
     assert allowed is True, reason
+
+
+def test_context_capture_time_is_measured_separately_from_cutoff_and_publication():
+    from dataclasses import replace
+    from datetime import timedelta
+
+    url = "https://example.test/form"
+    published = FIXED_NOW - timedelta(hours=4)
+    captured = FIXED_NOW + timedelta(minutes=2)
+    html = f'<meta property="article:published_time" content="{published.isoformat()}">' + _read("article.html")
+    candidates = (replace(_candidates(url)[0], search_group="match_context"),)
+    output = _collect(candidates, http=FakeHttp({url: {"body": html}}), capture_clock=lambda: captured)
+    source = output.bundle.sources[0]
+    assert source.usable
+    assert output.bundle.as_of == FIXED_NOW
+    assert output.bundle.article_capture_cutoff_at == captured
+    assert source.published_at == published
+    assert source.captured_at == output.bodies[0].captured_at == captured
+
+
+def test_official_cup_format_from_html_data_is_captured_as_original_text():
+    import json
+    from dataclasses import replace
+    from app.preview.discovery import CARABAO_FORMAT_URL
+
+    text = (
+        "The Carabao Cup is the EFL's showpiece cup competition and is one of the three major honours "
+        "of the domestic football season. It features a straight knock-out format across seven rounds, "
+        "with the semi-finals being played over two legs."
+    )
+    payload = f'<script>window.state={{content:{json.dumps(f"<p>{text}</p>")}}}</script>'
+    candidates = (replace(_candidates(CARABAO_FORMAT_URL)[0], search_group="match_context"),)
+    output = _collect(candidates, http=FakeHttp({CARABAO_FORMAT_URL: {"body": payload}}))
+    assert output.bundle.usable_sources[0].extractor == "efl_inline_content"
+    assert output.bodies[0].text == text

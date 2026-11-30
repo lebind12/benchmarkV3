@@ -323,6 +323,7 @@ def run_collection_generation(
     # 기존 호출부가 넘겨도 생성이 막히지 않도록 시그니처만 유지한다.
     admission: Callable[[Callable[[], Any]], dict[str, Any]] | None = None,
     test_scope=None,
+    context_workflow_version: str | None = None,
 ) -> dict[str, Any]:
     """수집 종료 뒤 프리뷰 생성을 시도하고, 수집 상태를 보존한 채 결과를 돌려준다.
 
@@ -426,6 +427,7 @@ def run_collection_generation(
                 reader=reader,
                 transport=transport,
                 result=result,
+                context_workflow_version=context_workflow_version,
             )
 
     result["state"] = "finished"
@@ -442,6 +444,7 @@ def _generate_one(
     reader,
     transport,
     result,
+    context_workflow_version=None,
 ) -> bool:
     """경기 하나를 생성하고 결과를 기록한다. 예외는 그 경기의 실패로만 남긴다."""
     fixture_id = candidate["fixture_id"]
@@ -455,6 +458,7 @@ def _generate_one(
                 transport=transport,
                 reader=reader,
                 label=candidate["label"],
+                **({"context_workflow_version": context_workflow_version} if context_workflow_version else {}),
             )
             write_session.commit()
     except FixtureResolutionError as exc:

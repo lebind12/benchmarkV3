@@ -18,6 +18,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { previewRunsApi } from '@/features/match-preview/api'
 import GroundingSources from '@/features/match-preview/GroundingSources.vue'
 import InlineEmphasis from './InlineEmphasis.vue'
+import ContextForecastCard from '@/components/home-preview/ContextForecastCard.vue'
+import { CONTEXT_FORECAST_WORKFLOW, readContextForecast } from '@/lib/api/contextForecast'
 import type {
   ReaderPreview,
   ReaderPreviewDiagnostics,
@@ -49,7 +51,18 @@ const paragraphs = computed<string[]>(() => {
  * 구성본에서 온 섹션 본문(표시 순서). 있으면 본문 영역을 이 목록으로 그린다.
  * 옛 S1 응답에는 이 값이 없으므로 그때는 기존 단일 본문 표시를 그대로 쓴다.
  */
-const sections = computed(() => preview.value?.sections ?? [])
+const contextForecast = computed(() => readContextForecast(preview.value?.context_forecast))
+const sections = computed(() => (preview.value?.sections ?? []).filter(
+  (section) => !contextForecast.value || section.section_id !== CONTEXT_FORECAST_WORKFLOW,
+))
+const contextTeams = computed(() => {
+  const fixture = preview.value?.fixture
+  const names = fixture?.label.split(/\s+(?:vs\.?|대)\s+/i) ?? []
+  return {
+    home: { name: names[0] || '홈팀', badge_url: fixture?.home_team_logo_url ?? null },
+    away: { name: names[1] || '원정팀', badge_url: fixture?.away_team_logo_url ?? null },
+  }
+})
 
 /** 섹션 본문을 문단으로 나눈다(저장된 본문을 그대로 나눈다). */
 function bodyParagraphs(body: string): string[] {
@@ -86,8 +99,11 @@ function isAlgorithmic(row: ReaderPreviewOutlook): boolean {
   return row.source_kind === 'api_prediction'
 }
 
+let loadSequence = 0
 async function load(runId: string) {
+  const sequence = ++loadSequence
   loading.value = true
+  preview.value = null
   errorMessage.value = null
   diagnostics.value = null
   diagnosticsOpen.value = false
@@ -97,6 +113,7 @@ async function load(runId: string) {
     return
   }
   const result = await previewRunsApi.readerPreview(runId)
+  if (sequence !== loadSequence) return
   loading.value = false
   if (!result.ok) {
     preview.value = null
@@ -149,6 +166,8 @@ watch(() => props.runId, (value) => load(value))
         새 정보 원문 묶음 경로의 **완성 본문**을 먼저 보여준다. 저장된 섹션 본문을 표시
         순서대로 그대로 낸다. 진단·수집 실패 사유는 여기 넣지 않는다(관리자 화면 몫).
       -->
+      <ContextForecastCard v-if="contextForecast" :forecast="contextForecast"
+        :home="contextTeams.home" :away="contextTeams.away" />
       <div v-if="sections.length" class="preview__sections" data-testid="preview-sections">
         <section
           v-for="section in sections"
@@ -173,7 +192,7 @@ watch(() => props.runId, (value) => load(value))
         </section>
       </div>
 
-      <div v-else class="preview__body" data-testid="preview-body">
+      <div v-else-if="!contextForecast" class="preview__body" data-testid="preview-body">
         <p v-for="(paragraph, index) in paragraphs" :key="index"><InlineEmphasis :text="paragraph" /></p>
       </div>
 

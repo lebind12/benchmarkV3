@@ -19,7 +19,8 @@ from app.preview import presentation
 from app.preview import store as store_module
 from app.preview.contracts import contract_versions
 from app.preview.modules import synthesis as synthesis_module
-from app.preview.section_structured import StructuredIdContext, team_logo_url
+from app.preview.registry import CONTEXT_FORECAST_WORKFLOW
+from app.preview.section_structured import StructuredIdContext, structured_from_payload, team_logo_url
 
 __all__ = [
     "build_bundle_reader_view",
@@ -92,6 +93,7 @@ _READER_SECTION_ORDER: tuple[str, ...] = (
     "section_outlook",
     "section_odds",
     "section_ai_forecast",
+    CONTEXT_FORECAST_WORKFLOW,
 )
 
 # 필수 섹션. 이 본문이 없으면 정상 완료로 표시하지 않는다(선택 섹션은 생략 가능).
@@ -224,7 +226,7 @@ def composition_section_blocks(
         body = str(row.get("body") or "").strip()
         unavailable = row.get("unavailable_reason")
         if not body:
-            if workflow in _REQUIRED_READER_SECTIONS:
+            if workflow in (*_REQUIRED_READER_SECTIONS, CONTEXT_FORECAST_WORKFLOW):
                 problems.append(
                     f"{workflow}: 본문이 없어 필수 섹션을 표시하지 못했습니다."
                     f" 사유: {unavailable or '사유 기록 없음'}"
@@ -232,7 +234,7 @@ def composition_section_blocks(
             continue
         if unavailable:
             # 부분 본문은 보존하지만 '정상 완료'는 아니다. 필수 섹션이면 문제로 남긴다.
-            if workflow in _REQUIRED_READER_SECTIONS:
+            if workflow in (*_REQUIRED_READER_SECTIONS, CONTEXT_FORECAST_WORKFLOW):
                 problems.append(f"{workflow}: 부분 결과입니다. 사유: {unavailable}")
         blocks.append(
             {
@@ -365,6 +367,28 @@ def build_bundle_reader_view(
         ],
         "complete": not problems,
     }
+    context_row = next((row for row in checked_rows if row.get("workflow_id") == CONTEXT_FORECAST_WORKFLOW), None)
+    if context_row is not None:
+        bundle = (store_module.load_information_bundle(session, run_id).get("bundle") or {}) if run_id else {}
+        as_of = bundle.get("as_of")
+        if isinstance(as_of, str) and as_of:
+            reader["data_as_of"] = as_of
+        teams = (bundle.get("db_snapshot") or {}).get("teams") or ()
+        by_id = {team.get("team_id"): team.get("name") for team in teams}
+        home = by_id.get(fixture_payload.get("home_team_id"))
+        away = by_id.get(fixture_payload.get("away_team_id"))
+        if home and away:
+            reader["fixture"]["label"] = f"{home} vs {away}"
+        result_ids = set(context_row.get("result_ids") or ())
+        payload = next(
+            (row.get("payload") for row in detail.results if str(row.get("result_id")) in result_ids),
+            None,
+        )
+        reader["context_forecast"] = structured_from_payload(
+            payload, workflow_id=CONTEXT_FORECAST_WORKFLOW
+        )["forecast"]
+        if not any(block["section_id"] == CONTEXT_FORECAST_WORKFLOW for block in blocks):
+            reader["complete"] = False
     if problems:
         # 독자 본문에는 사유를 넣지 않는다. 관리자 진단이 같은 값을 읽는다.
         reader["unavailable_reason"] = problems[0]
@@ -545,6 +569,8 @@ def _apply_display_names(reader: dict[str, Any], *, names) -> dict[str, Any]:
             "away_team_external_id": away_external,
             "home_team_logo_url": team_logo_url(home_external),
             "away_team_logo_url": team_logo_url(away_external),
+            **({"label": names.label(fixture=fixture, fallback=str(fixture.get("label") or ""))}
+               if reader.get("context_forecast") else {}),
         }
         fixture = localized["fixture"]
     players = [

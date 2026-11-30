@@ -325,6 +325,15 @@ _SECTION_WORKFLOWS: tuple[SectionWorkflowRegistration, ...] = (
         unrunnable_reason=None,
     ),
     SectionWorkflowRegistration(
+        workflow_id="section_ai_forecast_context",
+        display_name="경기 맥락·AI 전망",
+        description="경기 전 대회 맥락과 근거를 확인해 프리뷰와 예상 스코어를 작성합니다.",
+        module_ids=("D0", "S1"),
+        output_contract_version="context-forecast-output-3",
+        implemented=True,
+        unrunnable_reason=None,
+    ),
+    SectionWorkflowRegistration(
         workflow_id="section_synthesis",
         display_name="AI 예상·종합 섹션",
         description=(
@@ -337,6 +346,10 @@ _SECTION_WORKFLOWS: tuple[SectionWorkflowRegistration, ...] = (
         unrunnable_reason=None,
     ),
 )
+
+CONTEXT_FORECAST_WORKFLOW = "section_ai_forecast_context"
+CONTEXT_FORECAST_TRIAL_CONFIG = "mp11-bundle-context-trial-1"
+CONTEXT_FORECAST_RELEASE_CONFIG = "mp11-bundle-context-release-1"
 
 SECTION_WORKFLOWS: dict[str, SectionWorkflowRegistration] = {
     workflow.workflow_id: workflow for workflow in _SECTION_WORKFLOWS

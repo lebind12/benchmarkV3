@@ -674,3 +674,196 @@ describe('저장 본문 — 구성본이 고른 다른 실행의 섹션으로 �
     expect(previewApi.composition).not.toHaveBeenCalled()
   })
 })
+
+it('renders the new score-first card and clears its sources on fixture change', async () => {
+  const base = toMatchPreviewView(runData())
+  const contextForecast = {
+    score: '2-0',
+    context_card: {
+      version: 'context-card-1' as const,
+      one_liner: null,
+      context: [{
+        text: '승자가 준결승에 진출합니다.',
+        source: { kind: 'article' as const, label: '대회 공식 발표', url: 'https://example.test/cup' },
+      }],
+      reasons: [],
+      standings: [],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const card = wrapper.get('[data-testid="context-forecast-card"]')
+  expect(card.text()).toContain('2 : 0')
+  expect(card.text()).toContain('준결승')
+  expect(card.find('a').exists()).toBe(false)
+  await wrapper.setProps({ preview: { ...base, contextForecast: null } })
+  expect(wrapper.find('[data-testid="context-forecast-card"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('준결승')
+})
+
+it('renders a separately stored outlook with numbered links to full-width evidence', () => {
+  const base = toMatchPreviewView(runData())
+  const contextForecast = {
+    score: '1-2',
+    context_card: {
+      version: 'context-card-2' as const,
+      one_liner: null,
+      context: [],
+      standings: [],
+      outlook: [{ text: '원정팀이 주도권을 이어갈 수 있습니다.', evidence_numbers: [1] }],
+      limitations: [],
+      reasons: [{
+        text: '원정팀의 최근 컵 전적',
+        source: { kind: 'article' as const, label: '대회 원문', url: 'https://example.test/records' },
+      }],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const outlook = wrapper.get('[data-testid="context-outlook"]')
+  const evidence = wrapper.get('[data-testid="context-score-evidence"]')
+  expect(outlook.text()).toContain('원정팀이 주도권')
+  expect(outlook.text()).not.toContain('원정팀의 최근 컵 전적')
+  expect(evidence.get('h2').text()).toBe('예상 스코어 1:2의 근거')
+  expect(evidence.get('ol > li a').attributes('href')).toBe('https://example.test/records')
+  expect(outlook.get('a').attributes('href')).toBe('#' + evidence.get('ol > li').attributes('id'))
+})
+
+it('moves matched standings into comparison cards and preserves independent context', async () => {
+  const base = toMatchPreviewView(runData())
+  const asOf = '2026-11-29T17:23:03+00:00'
+  const contextForecast = {
+    score: '3-0',
+    context_card: {
+      version: 'context-card-2' as const,
+      one_liner: null,
+      reasons: [],
+      outlook: [],
+      limitations: [],
+      standings: [
+        { side: 'home' as const, rank: 4, points: 22, as_of: asOf },
+        { side: 'away' as const, rank: 18, points: 9, as_of: asOf },
+      ],
+      context: [
+        {
+          text: '현재 리그 4위(승점 22)에 위치한 홈팀은 선두권 경쟁을 이어가기 위해 승점 3점이 필요합니다. 경기장은 홈팀 구장입니다.',
+          source: { kind: 'standings' as const, label: 'Home 4위, 승점 22', as_of: asOf },
+        },
+        {
+          text: '리그 18위(승점 9)로 강등권에 처해 있는 원정팀은 잔류 경쟁을 치르고 있습니다.',
+          source: { kind: 'standings' as const, label: 'Away 18위, 승점 9', as_of: asOf },
+        },
+        {
+          text: '지난 맞대결은 무승부였습니다.',
+          source: { kind: 'article' as const, label: '기록 기사', url: 'https://example.test/form' },
+        },
+      ],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const stakes = wrapper.get('[data-testid="context-stakes"]')
+  expect(stakes.text()).toContain('승점의 의미')
+  expect(stakes.text().match(/승점 22/g)).toHaveLength(1)
+  expect(stakes.text().match(/승점 9/g)).toHaveLength(1)
+  expect(stakes.text()).not.toContain('승점 3점이 필요')
+  expect(stakes.text()).toContain('잔류 경쟁')
+  expect(stakes.text()).toContain('경기장은 홈팀 구장입니다.')
+  expect(stakes.text()).toContain('지난 맞대결은 무승부였습니다.')
+  expect(stakes.text()).not.toContain('기록 기사')
+  expect(stakes.find('a, time').exists()).toBe(false)
+
+  await wrapper.setProps({ preview: { ...base, contextForecast: {
+    ...contextForecast,
+    context_card: { ...contextForecast.context_card, standings: contextForecast.context_card.standings.slice(0, 1) },
+  } } })
+  expect(stakes.text()).toContain('현재 리그 4위(승점 22)')
+  expect(stakes.text()).toContain('지난 맞대결은 무승부였습니다.')
+  expect(stakes.find('.context-preview__standings').exists()).toBe(false)
+})
+
+it('shows the cup advancement badge only where a condition is stated and keeps the evidence link below', async () => {
+  const base = toMatchPreviewView(runData())
+  const source = { kind: 'article' as const, label: '대회 원문', url: 'https://example.test/cup' }
+  const contextForecast = {
+    score: '1-2',
+    context_card: {
+      version: 'context-card-2' as const,
+      one_liner: null,
+      context: [{ text: '8강은 단판이며, 승자가 준결승에 진출합니다.', source }],
+      standings: [],
+      outlook: [{ text: '원정팀이 주도권을 이어갈 수 있습니다.', evidence_numbers: [1] }],
+      limitations: [],
+      reasons: [{ text: '원정팀의 최근 컵 전적', source }],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const stakes = wrapper.get('[data-testid="context-stakes"]')
+  expect(stakes.text()).toContain('진출 조건')
+  expect(stakes.text()).toContain('승자가 준결승에 진출')
+  expect(stakes.find('a, time').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="context-score-evidence"] a').attributes('href')).toBe(source.url)
+
+  await wrapper.setProps({ preview: { ...base, contextForecast: {
+    ...contextForecast,
+    context_card: { ...contextForecast.context_card, context: [{ text: '현재 8강 라운드입니다.', source }] },
+  } } })
+  expect(stakes.text()).not.toContain('진출 조건')
+  expect(stakes.text()).toContain('현재 8강 라운드입니다.')
+})
+
+it('uses the stored lead topic even when a separate cup progression condition is present', () => {
+  const base = toMatchPreviewView(runData())
+  const source = { kind: 'article' as const, label: '경기 원문', url: 'https://example.test/cup' }
+  const contextForecast = {
+    score: '1-2',
+    context_card: {
+      version: 'context-card-2' as const,
+      context_topic: 'reunion' as const,
+      one_liner: null,
+      context: [
+        { text: '감독이 친정팀을 다시 만납니다.', source },
+        { text: '승자가 준결승에 진출합니다.', source },
+      ],
+      standings: [], reasons: [], outlook: [], limitations: [],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const stakes = wrapper.get('[data-testid="context-stakes"]')
+  expect(stakes.text()).toContain('친정팀과의 재회')
+  expect(stakes.text()).not.toContain('진출 조건')
+  expect(stakes.findAll('p').map((node) => node.text())).toEqual([
+    '감독이 친정팀을 다시 만납니다.', '승자가 준결승에 진출합니다.',
+  ])
+})
+
+it('shows four contextual statements and keeps verified numbers apart from current standings duplicates', () => {
+  const base = toMatchPreviewView(runData())
+  const asOf = '2026-11-29T17:23:03+00:00'
+  const standingsSource = { kind: 'standings' as const, label: 'Home 4위, 승점 22 / Away 18위, 승점 9', as_of: asOf }
+  const article = { kind: 'article' as const, label: '기록', url: 'https://example.test/football' }
+  const contextForecast = {
+    score: '2-0',
+    context_card: {
+      version: 'context-card-2' as const,
+      context_topic: 'table_stakes' as const,
+      one_liner: null,
+      context: [
+        {text: '현재 리그 4위(승점 22)에 위치한 홈팀은 최근 3경기 무패입니다.', source: standingsSource},
+        {text: '리그 18위(승점 9)로 원정팀은 잔류 경쟁을 이어갑니다.', source: standingsSource},
+        {text: '인접 팀은 리그 12경기를 치렀습니다.', source: standingsSource},
+        {text: '지난 맞대결은 1대 1로 끝났습니다.', source: article},
+      ],
+      standings: [
+        { side: 'home' as const, rank: 4, points: 22, as_of: asOf },
+        { side: 'away' as const, rank: 18, points: 9, as_of: asOf },
+      ],
+      reasons: [], outlook: [], limitations: [],
+    },
+  }
+  const wrapper = mount(MatchPreviewBody, { props: { preview: { ...base, contextForecast } } })
+  const stakes = wrapper.get('[data-testid="context-stakes"]')
+  expect(stakes.findAll('p').map((row) => row.text())).toEqual([
+    '홈팀은 최근 3경기 무패입니다.', '원정팀은 잔류 경쟁을 이어갑니다.',
+    '인접 팀은 리그 12경기를 치렀습니다.', '지난 맞대결은 1대 1로 끝났습니다.',
+  ])
+  expect(stakes.text().match(/승점 22/g)).toHaveLength(1)
+  expect(stakes.text().match(/승점 9/g)).toHaveLength(1)
+})

@@ -507,6 +507,85 @@ def _forecast(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _context_card(value: Any) -> dict[str, Any] | None:
+    from urllib.parse import urlsplit
+
+    if not isinstance(value, Mapping) or value.get("version") not in {"context-card-1", "context-card-2"}:
+        return None
+
+    def claim(raw):
+        if not isinstance(raw, Mapping) or not _text(raw.get("text")):
+            return None
+        source = raw.get("source")
+        if not isinstance(source, Mapping) or not _text(source.get("label")):
+            return None
+        source_kind = source.get("kind")
+        clean = {"kind": source_kind, "label": _text(source["label"])}
+        if source_kind == "article":
+            url = _text(source.get("url"))
+            try:
+                parsed = urlsplit(url or "")
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                    return None
+            except ValueError:
+                return None
+            clean.update(url=url, published_at=_text(source.get("published_at")))
+        elif source_kind == "standings":
+            clean["as_of"] = _text(source.get("as_of"))
+        elif source_kind == "results":
+            clean["matches"] = [
+                {key: row[key] for key in ("date", "home", "away", "home_score", "away_score")}
+                for row in source.get("matches") or ()
+                if isinstance(row, Mapping)
+                and all(_text(row.get(key)) for key in ("date", "home", "away"))
+                and all(type(row.get(key)) is int and row[key] >= 0 for key in ("home_score", "away_score"))
+            ]
+            if not clean["matches"]:
+                return None
+        else:
+            return None
+        return {"text": _text(raw["text"]), "source": clean}
+
+    standings = [
+        {key: row[key] for key in ("side", "rank", "points", "as_of")}
+        for row in value.get("standings") or ()
+        if isinstance(row, Mapping) and row.get("side") in ("home", "away") and _text(row.get("as_of"))
+        and all(type(row.get(key)) is int for key in ("rank", "points"))
+    ]
+    raw_reasons = value.get("reasons") or ()
+    reasons = []
+    projected_numbers = {}
+    for original_number, raw in enumerate(raw_reasons, 1):
+        projected = claim(raw)
+        if projected:
+            reasons.append(projected)
+            projected_numbers[original_number] = len(reasons)
+    result = {
+        "version": value["version"],
+        "one_liner": claim(value.get("one_liner")),
+        "context": [row for raw in value.get("context") or () if (row := claim(raw))],
+        "standings": standings if {row["side"] for row in standings} == {"home", "away"} else [],
+        "reasons": reasons,
+    }
+    if value["version"] == "context-card-2":
+        outlook = []
+        for paragraph in value.get("outlook") or ():
+            if not isinstance(paragraph, Mapping):
+                continue
+            text = _text(paragraph.get("text"))
+            refs = paragraph.get("evidence_numbers")
+            if text and isinstance(refs, list) and refs and all(
+                type(number) is int and number in projected_numbers for number in refs
+            ):
+                outlook.append({"text": text, "evidence_numbers": [projected_numbers[n] for n in refs]})
+        if "context_topic" in value:
+            topic = _text(value.get("context_topic"))
+            result["context_topic"] = topic if topic in {"table_stakes", "advancement", "reunion", "rivalry"} else None
+        result["outlook"] = outlook
+        result["limitations"] = [text for raw in value.get("limitations") or () if (text := _text(raw))]
+    return result
+
+
 def structured_from_payload(
     payload: Mapping[str, Any] | None,
     *,
@@ -534,6 +613,9 @@ def structured_from_payload(
         data = {**dict(structured), **data}
 
     forecast = _forecast(data)
+    card = _context_card(data.get("context_card")) if workflow_id == "section_ai_forecast_context" else None
+    if card is not None and forecast is not None:
+        forecast["context_card"] = card
     return {
         "structured_version": STRUCTURED_VERSION,
         "workflow_id": workflow_id,

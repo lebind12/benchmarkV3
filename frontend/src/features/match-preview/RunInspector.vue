@@ -33,6 +33,7 @@ const props = withDefaults(
   defineProps<{
     runId: string
     hideApproval?: boolean
+    approvalWorkflow?: string
   }>(),
   { hideApproval: false },
 )
@@ -66,6 +67,12 @@ async function load() {
     return
   }
   detail.value = result.data
+  if (props.approvalWorkflow) {
+    selectedWorkflowId.value = props.approvalWorkflow
+    selectedSectionResultId.value = result.data.section_results?.find(
+      (section) => section.workflow_id === props.approvalWorkflow,
+    )?.section_result_id ?? null
+  }
   if (!activeModuleId.value && result.data.inspector_modules.length > 0) {
     activeModuleId.value = result.data.inspector_modules[0].module_execution_id
   }
@@ -137,8 +144,13 @@ const activeSectionResult = computed<SectionResultView | null>(() => {
 })
 
 /** 승인 근거로 쓸 수 있는 섹션 결과. 모의 시연 결과뿐이면 null이다. */
+const approvalRows = computed(() => (detail.value?.section_approvals ?? []).filter(
+  (row) => !props.approvalWorkflow || row.workflow_id === props.approvalWorkflow,
+))
 const approvableSectionResult = computed<SectionResultView | null>(() => {
-  const candidate = activeSectionResult.value
+  const candidate = selectedWorkflowId.value
+    ? sectionResults.value.find((row) => row.workflow_id === selectedWorkflowId.value && row.approvable)
+    : activeSectionResult.value
   if (!candidate || !candidate.approvable) return null
   return candidate
 })
@@ -517,8 +529,8 @@ function formatTime(value: string | null): string {
         <h3 class="undo__title">섹션 워크플로우 승인</h3>
         <p class="inspector__note">{{ detail.approval_note }}</p>
 
-        <table v-if="detail.section_approvals.length" class="table" data-testid="section-approvals">
-          <caption>승인 현황 {{ detail.section_approvals.length }}개 섹션</caption>
+        <table v-if="approvalRows.length" class="table" data-testid="section-approvals">
+          <caption>승인 현황 {{ approvalRows.length }}개 섹션</caption>
           <thead>
             <tr>
               <th scope="col">섹션</th>
@@ -528,7 +540,7 @@ function formatTime(value: string | null): string {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in detail.section_approvals" :key="row.workflow_id">
+            <tr v-for="row in approvalRows" :key="row.workflow_id">
               <td>
                 <button
                   class="approval__select"
@@ -556,7 +568,7 @@ function formatTime(value: string | null): string {
         </p>
 
         <p
-          v-if="detail.section_approvals.length && !approvableSectionResult"
+          v-if="approvalRows.length && !approvableSectionResult"
           class="notice notice--info"
           data-testid="approval-no-evidence"
         >
@@ -600,7 +612,7 @@ function formatTime(value: string | null): string {
           <button
             class="button"
             type="button"
-            :disabled="approvalPending"
+            :disabled="approvalPending || (!!approvalWorkflow && !approvableSectionResult)"
             data-testid="approval-submit"
             @click="approveSection"
           >

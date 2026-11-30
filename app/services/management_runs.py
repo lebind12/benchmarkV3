@@ -1027,6 +1027,7 @@ def run_home_preview_after_sync(*, collection_status="succeeded", cancelled=None
     생성은 기존 `generate_match_preview(trigger="collection")`만 쓴다. 옛
     ProductionPreviewGenerator 경로를 새로 호출하지 않는다.
     """
+    from app.preview.config import get_settings as get_preview_settings
     from app.services.home_preview_collection import (
         preview_session_factory,
         run_collection_generation,
@@ -1047,6 +1048,7 @@ def run_home_preview_after_sync(*, collection_status="succeeded", cancelled=None
             cycle_limit=settings.home_preview_cycle_limit,
             cancelled=cancelled,
             test_scope=test_scope,
+            **({"context_workflow_version": version} if (version := get_preview_settings().home_context_workflow_version) else {}),
         )
     except Exception as exc:  # noqa: BLE001 - 프리뷰 실패는 수집 결과를 덮지 않는다
         return {

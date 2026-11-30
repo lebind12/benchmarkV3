@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { previewRunsApi } from './api'
 import MatchPreview from './MatchPreview.vue'
+import RunInspector from './RunInspector.vue'
 import type { FixtureCandidate } from './fixtures'
 import type { BundlePreviewRunResponse } from './types'
 
@@ -17,6 +18,11 @@ const result = ref<BundlePreviewRunResponse | null>(null)
 const resultFixture = ref<FixtureCandidate | null>(null)
 const readVersion = ref(0)
 let lookupSequence = 0
+let polling = true
+const activeRunId = ref<string | null>(null)
+const isContextResult = ref(false)
+const approvalOpen = ref(false)
+onUnmounted(() => { polling = false })
 
 const fixtureId = computed(() => {
   const input = fixtureNumber.value.trim()
@@ -62,14 +68,27 @@ async function checkFixture() {
   emit('select', response.data)
 }
 
-async function generate() {
+async function generate(includeContext = false) {
   const fixture = confirmed.value
   if (!fixture?.selectable || running.value || checking.value) return
   running.value = true
   message.value = null
   result.value = null
   resultFixture.value = fixture
-  const response = await previewRunsApi.runBundle(fixture.fixture_id)
+  activeRunId.value = null
+  isContextResult.value = includeContext
+  const requestKey = `context-preview-request:${fixture.fixture_id}`
+  const requestId = includeContext ? sessionStorage.getItem(requestKey) ?? crypto.randomUUID() : null
+  if (requestId) sessionStorage.setItem(requestKey, requestId)
+  let response = requestId
+    ? await previewRunsApi.runBundle(fixture.fixture_id, { includeContext: true, requestId })
+    : await previewRunsApi.runBundle(fixture.fixture_id)
+  while (polling && includeContext && response.ok && ['queued', 'running', 'retry_wait'].includes(response.data.status)) {
+    activeRunId.value = response.data.run_id
+    await new Promise((resolve) => window.setTimeout(resolve, 3000))
+    if (!polling) return
+    response = await previewRunsApi.bundleJob(activeRunId.value)
+  }
   running.value = false
   if (!response.ok) {
     message.value = response.kind === 'network'
@@ -77,6 +96,7 @@ async function generate() {
       : response.message
     return
   }
+  if (requestId) sessionStorage.removeItem(requestKey)
   result.value = response.data
   readVersion.value++
 }
@@ -100,10 +120,13 @@ async function generate() {
       <p>{{ confirmed.league_name }} · {{ confirmed.kickoff_at }} · 경기 번호 {{ confirmed.fixture_id }}</p>
       <p v-if="!confirmed.selectable">이 경기는 현재 실행할 수 없습니다. 저장된 경기 정보를 확인하세요.</p>
     </div>
-    <button class="generation__start" type="button" :disabled="!confirmed?.selectable || running || checking" @click="generate" data-testid="bundle-generate">
+    <button class="generation__start" type="button" :disabled="!confirmed?.selectable || running || checking" @click="generate()" data-testid="bundle-generate">
       {{ running ? '프리뷰 생성 중…' : '이 경기 전체 프리뷰 생성' }}
     </button>
+    <button v-if="confirmed?.selectable" type="button" :disabled="running || checking"
+      @click="generate(true)">경기 맥락 프리뷰 시험</button>
     <p v-if="running" role="status">{{ resultFixture?.label }} 프리뷰를 생성하고 저장하는 중입니다.</p>
+    <RouterLink v-if="activeRunId && !result" :to="`/admin?tab=preview&previewRun=${activeRunId}`">접수된 실행 열기</RouterLink>
     <p v-if="message" role="alert" class="generation__error">{{ message }}</p>
     <RouterLink to="/admin?tab=preview">저장된 실행 목록</RouterLink>
 
@@ -115,6 +138,10 @@ async function generate() {
         <RouterLink :to="`/admin?tab=preview&previewRun=${encodeURIComponent(result.run_id)}`">요청·원문·섹션 재실행</RouterLink>
       </nav>
       <MatchPreview :key="`${result.run_id}:${readVersion}`" :run-id="result.run_id" />
+      <details v-if="isContextResult && result.section_result_ids.section_ai_forecast_context" @toggle="approvalOpen = ($event.target as HTMLDetailsElement).open">
+        <summary>경기 맥락 전망 버전 승인</summary>
+        <RunInspector v-if="approvalOpen" :run-id="result.run_id" approval-workflow="section_ai_forecast_context" />
+      </details>
       <details class="generation__diagnostics">
         <summary>실행 정보</summary>
         <p>실행 ID {{ result.run_id }} · 실제 호출 {{ result.external_calls }}회</p>

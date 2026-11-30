@@ -82,6 +82,7 @@ class PreviewSettings(BaseSettings):
     model_timeout_seconds: int = Field(default=300, gt=0)
     # 실제 유료 호출은 명시적 플래그가 있을 때만 열린다. 기본은 닫힘이다.
     model_live_enabled: bool = False
+    home_context_workflow_version: str | None = None
 
     # --- 원래 benchmark 연결 (단일 기준) ----------------------------------
     @property

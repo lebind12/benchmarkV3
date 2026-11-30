@@ -179,3 +179,150 @@ def test_approval_status_reads_stored_rows_only(client, make_user, session_facto
             text("SELECT count(*) FROM preview_dev.preview_section_approvals")
         ).scalar_one()
     assert row_count == 0
+
+
+def test_context_forecast_has_separate_approval_and_preserves_production_versions():
+    from app.preview import version_manifest
+
+    assert {
+        key: version_manifest.workflow_version_of(key)
+        for key in ("section_players", "section_availability", "section_ai_forecast")
+    } == {
+        "section_players": "section_players@75313897ac9b749e",
+        "section_availability": "section_availability@81c30e5bb989e7fe",
+        "section_ai_forecast": "section_ai_forecast@c186f27356d4bb80",
+    }
+    context_id = "section_ai_forecast_context"
+    assert context_id in section_workflow_ids()
+    assert version_manifest.workflow_version_of(context_id).startswith(context_id + "@")
+    assert {entry.module_id for entry in version_manifest.constituents_for_workflow(context_id)} >= {
+        "D0", "S1", "discovery_context", "context_collection", "compose_body",
+    }
+
+
+def test_context_approval_keeps_legacy_active_and_automatic_workflow_selection(session_factory):
+    import uuid
+    from app.preview import pipeline, store, version_manifest
+    from app.preview.contracts import Environment, ExecutionContext, ExecutionLimits, OperationKind, QualityStatus, RunMode
+
+    legacy, candidate = "section_ai_forecast", "section_ai_forecast_context"
+    with session_factory() as session:
+        for key in (legacy, candidate):
+            run_id = uuid.uuid4()
+            store.store_run(session, ExecutionContext(
+                run_id=run_id, operation_kind=OperationKind.SECTION, environment=Environment.DEV,
+                mode=RunMode.LIVE, actor_id=1, config_version="context-test",
+                limits=ExecutionLimits(model_requests=0, api_requests=0, attempts_per_call=1, deadline_seconds=10),
+            ))
+            section = store.save_section_result(
+                session, run_id=run_id, workflow_id=key, workflow_version=version_manifest.workflow_version_of(key),
+                title="테스트 전망", body="예상 스코어 2–1", version=1, mode=RunMode.LIVE,
+                environment=Environment.DEV, quality=QualityStatus.READY, output_contract_version="test",
+                contract_version="test", actor_id=1,
+            )
+            approved = approvals.approve_section_version(
+                session, workflow_id=key, run_id=run_id, section_result_id=section.id, actor_id=1,
+            )
+            assert approved.workflow_version == version_manifest.workflow_version_of(key)
+        assert all(approvals.section_approval_status(session, key).approved for key in (legacy, candidate))
+        assert legacy in pipeline.bundle_workflows()
+        assert candidate not in pipeline.bundle_workflows()
+
+
+def test_collection_selects_only_the_explicit_current_approval_and_reverts_without_it(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.preview import bundle_pipeline, version_manifest
+    from app.services import match_preview
+
+    active_version = version_manifest.workflow_version_of("section_ai_forecast_context")
+    enabled = SimpleNamespace(approved=False, current_version=active_version)
+    monkeypatch.setattr(approvals, "section_approval_status", lambda *_: enabled)
+    graph = Mock()
+    monkeypatch.setattr(bundle_pipeline, "run_bundle_pipeline", graph)
+    reader = Mock()
+    reader.get_fixture.return_value = SimpleNamespace(
+        fixture_id=3652, league_id=6, season=2026, home_team_id=4, away_team_id=5,
+        kickoff_at=datetime(2026, 12, 17, 19, tzinfo=timezone.utc), label="Home vs Away",
+        home_team_name="Home", away_team_name="Away", league_name="League",
+    )
+    def generation(version=None):
+        match_preview.generate_match_preview(
+            fixture_id=3652, actor_id=None, trigger="collection", session=Mock(),
+            transport=Mock(), reader=reader, context_workflow_version=version,
+        )
+        return graph.call_args.kwargs
+
+    assert "include_context" not in generation(active_version)
+    enabled.approved = True
+    assert generation(active_version)["context_approved"] is True
+    assert "include_context" not in generation("old-version")
+    assert "include_context" not in generation()
+
+
+def test_public_get_reverts_when_the_context_selection_or_approval_changes(client, session_factory, monkeypatch):
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from app.api.v1 import home_preview
+    from app.preview import store, version_manifest
+    from app.preview.contracts import Environment, ExecutionContext, FixtureIdentity, OperationKind, QualityStatus, RunMode, RunStatus
+    from app.preview.models import PreviewSectionApproval
+    from app.preview.registry import CONTEXT_FORECAST_RELEASE_CONFIG, CONTEXT_FORECAST_WORKFLOW
+    from app.preview.retry import BudgetLimits
+    from app.services import home_preview_document
+
+    fixture = FixtureIdentity(983702, 6, 2026, 17, 29, datetime(2026, 12, 17, tzinfo=timezone.utc))
+    current = version_manifest.workflow_version_of(CONTEXT_FORECAST_WORKFLOW)
+    policy = SimpleNamespace(home_context_workflow_version=current)
+    monkeypatch.setattr(home_preview_document, "get_preview_settings", lambda: policy)
+    monkeypatch.setattr(home_preview, "_fixture_display", lambda *_: {"external_id": fixture.fixture_id})
+    with session_factory() as session:
+        def create(workflow, config_version, created):
+            run_id = uuid.uuid4()
+            store.store_run(session, ExecutionContext(
+                run_id=run_id, operation_kind=OperationKind.PREVIEW,
+                environment=Environment.DEV, mode=RunMode.LIVE, actor_id=1,
+                config_version=config_version, limits=BudgetLimits().execution_limits(),
+            ), fixture=fixture, status=RunStatus.SUCCEEDED)
+            row = store.save_section_result(
+                session, run_id=run_id, workflow_id=workflow, workflow_version=version_manifest.workflow_version_of(workflow),
+                title="계산 전망", body="예상 스코어 2–1", version=1, mode=RunMode.LIVE,
+                environment=Environment.DEV, quality=QualityStatus.READY, output_contract_version="test",
+                contract_version="test", actor_id=1, now=created,
+            )
+            return run_id, row.id
+
+        cutoff = datetime(2026, 11, 27, tzinfo=timezone.utc)
+        legacy_run, _ = create("section_ai_forecast", "mp11-bundle-pipeline-3", cutoff)
+        candidate_run, candidate_section = create(
+            CONTEXT_FORECAST_WORKFLOW, CONTEXT_FORECAST_RELEASE_CONFIG, cutoff + timedelta(days=1),
+        )
+        store.save_section_result(
+            session, run_id=candidate_run, workflow_id="section_players", workflow_version="v1",
+            title="주목 선수", body="더 최신인 다른 섹션", version=1, mode=RunMode.LIVE,
+            environment=Environment.DEV, quality=QualityStatus.READY, output_contract_version="test",
+            contract_version="test", actor_id=1, now=cutoff + timedelta(days=1),
+        )
+        candidate_approval = approvals.approve_section_version(
+            session, workflow_id=CONTEXT_FORECAST_WORKFLOW, run_id=candidate_run,
+            section_result_id=candidate_section, actor_id=1,
+        )
+        session.commit()
+        assert candidate_approval.workflow_version == current
+
+        def read():
+            response = client.get(f"/api/v1/home/fixtures/{fixture.fixture_id}/document")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        assert read()["run_id"] == str(candidate_run)
+        policy.home_context_workflow_version = None
+        assert read()["run_id"] == str(legacy_run)
+        policy.home_context_workflow_version = current
+        approval_row = session.get(PreviewSectionApproval, candidate_approval.approval_id)
+        approval_row.workflow_version = "previous-context-version"
+        session.commit()
+        assert read()["run_id"] == str(legacy_run)
+        assert all(row["workflow_id"] != CONTEXT_FORECAST_WORKFLOW for row in read()["sections"])

@@ -42,6 +42,7 @@ const SECTION_ORDER = [
   'section_outlook',
   'section_odds',
   'section_ai_forecast',
+  'section_ai_forecast_context',
 ] as const
 
 const SECTION_DISPLAY_NAMES: Record<string, string> = {
@@ -51,6 +52,7 @@ const SECTION_DISPLAY_NAMES: Record<string, string> = {
   section_odds: '배당 흐름',
   section_outlook: '매체 전망',
   section_ai_forecast: 'AI 경기 전망',
+  section_ai_forecast_context: '경기 맥락·AI 전망',
   section_synthesis: '종합 프리뷰',
 }
 

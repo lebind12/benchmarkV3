@@ -212,7 +212,10 @@ def generate_match_preview(
     now: Any = None,
     mode: Any = None,
     limits: Any = None,
-) -> BundlePipelineOutcome:
+    include_context: bool = False,
+    context_workflow_version: str | None = None,
+    queued_run_id: Any = None,
+) -> BundlePipelineOutcome | None:
     """경기 한 건의 프리뷰를 **기존 LangGraph로 한 번** 생성한다.
 
     인자:
@@ -228,6 +231,7 @@ def generate_match_preview(
     """
     if trigger not in ("admin", "collection"):
         raise ValueError(f"unknown trigger: {trigger!r}")
+
 
     # 조회기 수명: 한 번 열어 **해석과 생성 단계가 같은 조회기**를 쓴다.
     #
@@ -287,6 +291,20 @@ def generate_match_preview(
             kwargs["mode"] = mode
         if limits is not None:
             kwargs["limits"] = limits
+        if trigger == "collection":
+            from app.preview.approvals import selected_context_version
+
+            include_context = selected_context_version(session, context_workflow_version) is not None
+        if queued_run_id is not None:
+            kwargs["queued_run_id"] = queued_run_id
+        if include_context:
+            kwargs.update(
+                include_context=True,
+                context_approved=trigger == "collection",
+                home_team=resolution.record.home_team_name,
+                away_team=resolution.record.away_team_name,
+                league=resolution.record.league_name,
+            )
 
         return bundle_pipeline.run_bundle_pipeline(session, **kwargs)
     finally:

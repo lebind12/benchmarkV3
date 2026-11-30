@@ -28,6 +28,7 @@ import csv
 import hashlib
 import io
 import ipaddress
+import json
 import re
 import socket
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 from urllib.parse import urljoin, urlparse
 
 from app.preview.contracts import FixtureIdentity, RequestClass
-from app.preview.discovery import Candidate, normalize_candidate_url
+from app.preview.discovery import CARABAO_FORMAT_URL, Candidate, normalize_candidate_url
 from app.preview.information_bundle import (
     ODDS_MARKET_REGULATION_1X2,
     BundleSource,
@@ -647,6 +648,53 @@ def extract_article_text(html: str, *, url: str | None = None) -> Extracted | No
     return Extracted(text=text, method=method, extractor=extractor)
 
 
+_EFL_INLINE_CONTENT = re.compile(r'(?:^|[,{])content:("(?:[^"\\]|\\.)*")')
+
+
+def _official_competition_text(html: str) -> Extracted | None:
+    # EFL serializes the published content of this page as HTML string data.
+    for match in _EFL_INLINE_CONTENT.finditer(html):
+        try:
+            content = json.loads(match.group(1))
+        except ValueError:
+            continue
+        if "straight knock-out" not in content.casefold():
+            continue
+        rendered = _html_to_text(content)
+        if rendered:
+            return Extracted(rendered, "article", "efl_inline_content")
+    return None
+
+
+def _article_times(html: str) -> dict[str, datetime]:
+    from html.parser import HTMLParser
+
+    times: dict[str, datetime] = {}
+
+    class Metadata(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag != "meta":
+                return
+            props = dict(attrs)
+            key = {
+                "article:published_time": "published_at",
+                "article:modified_time": "modified_at",
+                "datePublished": "published_at",
+                "dateModified": "modified_at",
+            }.get(props.get("property") or props.get("itemprop"))
+            if key is None:
+                return
+            try:
+                value = datetime.fromisoformat(props.get("content") or "")
+            except ValueError:
+                return
+            if value.utcoffset() is not None:
+                times[key] = max(value, times.get(key, value))
+
+    Metadata().feed(html)
+    return times
+
+
 def _looks_like_prose(text: str) -> bool:
     """문단형 텍스트인지 대략 판정한다. 새 사실 판정이 아니라 폴백 라벨용 휴리스틱이다."""
     lines = [line for line in text.splitlines() if line.strip()]
@@ -686,6 +734,8 @@ class CollectedSource:
     redirects: tuple[str, ...] = ()
     # 실패한 출처도 리다이렉트 홉 수를 남긴다(URL 목록이 없을 때 사용).
     redirect_count: int = 0
+    published_at: datetime | None = None
+    modified_at: datetime | None = None
 
     @property
     def redirect_hops(self) -> int:
@@ -1028,6 +1078,8 @@ def _to_bundle_source(source: CollectedSource, *, group_fallback: str | None) ->
         method=source.method,
         title=source.title,
         captured_at=source.collected_at,
+        published_at=source.published_at,
+        modified_at=source.modified_at,
         http_status=source.http_status,
         redirects=redirect_count,
         extractor=source.extractor,
@@ -1180,6 +1232,7 @@ def collect_with_bodies(
     budget: RunBudget,
     http: HttpClient | None = None,
     now: datetime | Callable[[], datetime] | None = None,
+    capture_clock: Callable[[], datetime] | None = None,
     max_sources: int = MAX_SOURCES_PER_BUNDLE,
     include_odds: bool = True,
     home_team_names: Sequence[str] = (),
@@ -1324,6 +1377,7 @@ def collect_with_bodies(
                 budget.http_release(HTTP_OWNER_ARTICLES, reserve_now)
             raise
 
+        captured_at = _resolve_now(capture_clock) if capture_clock is not None else moment
         actual_hops = max(1, int(getattr(fetch, "hop_count", 1) or 1))
         if supports_gate:
             used_hops += nonlocal_used[0]
@@ -1338,7 +1392,7 @@ def collect_with_bodies(
                         source_id=source_id,
                         candidate=candidate,
                         group=group,
-                        fetched_at=moment,
+                        fetched_at=captured_at,
                         failure="budget_exhausted",
                         detail=(
                             "다음 홉을 보내기 전에 API 예산이 소진되어 전송을 중단했습니다."
@@ -1373,7 +1427,7 @@ def collect_with_bodies(
                         source_id=source_id,
                         candidate=candidate,
                         group=group,
-                        fetched_at=moment,
+                        fetched_at=captured_at,
                         failure="redirect_over_budget",
                         detail=(
                             f"리다이렉트 홉 {actual_hops}회가 예산 예약({reserve_now}회)을"
@@ -1407,7 +1461,7 @@ def collect_with_bodies(
                     source_id=source_id,
                     candidate=candidate,
                     group=group,
-                    fetched_at=moment,
+                    fetched_at=captured_at,
                     failure="redirect_blocked",
                     detail=(
                         f"리다이렉트 홉 {blocked_hop}이 공개 대상이 아닙니다."
@@ -1437,7 +1491,7 @@ def collect_with_bodies(
                     source_id=source_id,
                     candidate=candidate,
                     group=group,
-                    fetched_at=moment,
+                    fetched_at=captured_at,
                     failure=failure,
                     detail=detail,
                     final_url=fetch.final_url,
@@ -1451,7 +1505,10 @@ def collect_with_bodies(
             )
             continue
 
-        extracted = extract_article_text(html, url=fetch.final_url)
+        extracted = None
+        if canonical == CARABAO_FORMAT_URL and fetch.final_url == CARABAO_FORMAT_URL:
+            extracted = _official_competition_text(html)
+        extracted = extracted or extract_article_text(html, url=fetch.final_url)
         if extracted is None or len(extracted.text.strip()) < MIN_USABLE_TEXT_CHARS:
             failed_hops += 1
             # 너무 짧은 추출은 본문 확보로 세지 않는다. JS 셸 마커가 있으면 그 사유,
@@ -1471,7 +1528,7 @@ def collect_with_bodies(
                     source_id=source_id,
                     candidate=candidate,
                     group=group,
-                    fetched_at=moment,
+                    fetched_at=captured_at,
                     failure=failure,
                     detail=detail,
                     final_url=fetch.final_url,
@@ -1502,7 +1559,7 @@ def collect_with_bodies(
                 requested_url=candidate.requested_url,
                 final_url=fetch.final_url,
                 method=_collection_method(extracted),
-                collected_at=moment,
+                collected_at=captured_at,
                 http_status=fetch.status_code,
                 kind=candidate.kind,
                 title=candidate.title or _title_from_html(html),
@@ -1516,6 +1573,7 @@ def collect_with_bodies(
                 search_group=group,
                 redirects=redirects,
                 redirect_count=len(redirects),
+                **(_article_times(html) if group == "match_context" else {}),
             )
         )
         bodies.append(
@@ -1528,10 +1586,13 @@ def collect_with_bodies(
                 extractor=extracted.extractor,
                 extraction=extracted.method,
                 html_sha256=_sha256(html),
-                captured_at=moment,
+                captured_at=captured_at,
             )
         )
 
+    article_capture_cutoff = (
+        min(_resolve_now(capture_clock), fixture.kickoff_at) if capture_clock is not None else None
+    )
     sources = _trim_to_total_limit(sources)
 
     odds: OddsObservation | None = None
@@ -1575,6 +1636,7 @@ def collect_with_bodies(
         network_usage=network_usage,
         mode=mode,
         as_of=moment,
+        article_capture_cutoff_at=article_capture_cutoff,
         build_note=build_note or (
             "브라우저 없는 HTTP 수집. 기사↔DB 교차 검증 없음, grounding chunks 필수 아님."
         ),

@@ -29,7 +29,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.preview import store as store_module
+from app.preview import approvals as workflow_approvals, store as store_module
+from app.preview.config import get_settings as get_preview_settings
 from app.preview.models import (
     PreviewResult,
     PreviewRun,
@@ -68,6 +69,12 @@ _MOCK_MODE = "mock"
 # 공개 문서 후보에서 **제외**하는 실행 상태. 취소는 기존 규칙이고, 실패는 필수 섹션을
 # 만들지 못한 실행이 이전 정상 문서를 덮지 않게 하려는 같은 경계다. 실행 기록과 관리자
 # 진단은 그대로 남으며, 부분 자료로 끝난 성공 실행의 부분 표시 정책은 바꾸지 않는다.
+from app.preview.registry import (
+    CONTEXT_FORECAST_RELEASE_CONFIG,
+    CONTEXT_FORECAST_TRIAL_CONFIG,
+    CONTEXT_FORECAST_WORKFLOW,
+)
+
 _NON_PUBLIC_RUN_STATUSES = frozenset({"cancelled", "failed"})
 
 # 킥오프 6시간 이내인데 문서가 없는 구간. 기존 생성 일정(6시간)과 같은 값이며 새 생성
@@ -160,7 +167,7 @@ def _displayable(
     게시하지 않는다. failed/cancelled 실행은 후보 단계(`_is_eligible_document_run`)에서,
     정본 불일치(`storage_mismatch`)는 `_decorate_rows`가 본문을 비우는 방식으로 계속 막는다.
 
-    `approved`/`evidence` 인자는 호출부 호환을 위해 남기되 판정에 쓰지 않는다.
+    맥락 전망은 현재 선택·승인 버전만 허용한다.
     """
     if not _text(row.get("body")):
         return False
@@ -168,6 +175,12 @@ def _displayable(
         return False
     workflow_id = _text(row.get("workflow_id"))
     version = _version_set(row.get("workflow_version"))
+    if workflow_id == CONTEXT_FORECAST_WORKFLOW:
+        return (
+            version is not None
+            and not row.get("unavailable_reason")
+            and version in (approved or {}).get(workflow_id, ())
+        )
     return workflow_id is not None and version is not None
 
 
@@ -184,7 +197,7 @@ def _chosen_rows(
     워크플로우는 표시 불가여도 `claimed`에 남겨 아래 채우기 대상에서 제외한다. 대신 넣으면
     관리자가 저장한 조합과 홈 본문이 달라진다(수용 기준 DOC-PRESENT 위반).
 
-    승인 여부는 이 선택에 영향을 주지 않는다(게시는 승인에 의존하지 않는다).
+    맥락 전망은 현재 선택·승인 버전만 반환한다.
     """
     by_id = {
         str(row.get("section_result_id")): row
@@ -254,7 +267,7 @@ def select_document(
     `composition_result_ids`를 갖는다. 표시할 본문이 하나도 없는 실행은 후보에서
     빠지므로, 본문 없는 새 실행이 이전 문서를 밀어내지 않는다.
 
-    승인 인자는 호환용이며 선택에 쓰지 않는다. 게시는 워크플로우 승인에 의존하지 않는다.
+    기존 전망의 공개 조건은 유지한다. 맥락 전망은 선택·승인 버전과 일치해야 한다.
     """
     best: dict[str, Any] | None = None
     best_key: tuple[datetime, str] | None = None
@@ -263,6 +276,12 @@ def select_document(
         selected = [str(item) for item in (run.get("composition_result_ids") or ())]
         chosen = _chosen_rows(sections, selected, approved, evidence)
         if not chosen:
+            continue
+        workflows = {row.get("workflow_id") for row in chosen}
+        has_context = run.get("config_version") == CONTEXT_FORECAST_RELEASE_CONFIG or any(
+            row.get("workflow_id") == CONTEXT_FORECAST_WORKFLOW for row in sections
+        )
+        if has_context and not workflows.intersection((CONTEXT_FORECAST_WORKFLOW, "section_ai_forecast")):
             continue
         saved_at = _saved_at(chosen)
         if saved_at is None:
@@ -403,6 +422,8 @@ def project_document(
         )
     present_workflows = {str(item.get("workflow_id") or "") for item in sections}
     for required_workflow in REQUIRED_READER_SECTIONS:
+        if required_workflow == "section_ai_forecast" and CONTEXT_FORECAST_WORKFLOW in present_workflows:
+            continue
         if required_workflow not in present_workflows:
             msg = f"{required_workflow}: 표시할 수 있는 승인 본문이 없어 필수 섹션이 누락되었습니다."
             if msg not in problems:
@@ -524,7 +545,8 @@ def _is_eligible_document_run(run: Any) -> bool:
     if cfg is not None:
         cfg_str = str(cfg).strip()
         if (
-            cfg_str.startswith("mp10-")
+            cfg_str == CONTEXT_FORECAST_TRIAL_CONFIG
+            or cfg_str.startswith("mp10-")
             or cfg_str.startswith("mp02-demo")
             or cfg_str.startswith("mp04-fixture-catalog")
         ):
@@ -542,6 +564,7 @@ def _read_runs(session: Session, external_id: int, *, limit: int = 50):
             PreviewRun.mode != _MOCK_MODE,
             PreviewRun.operation_kind.in_(("preview", "section")),
             ~PreviewRun.config_version.startswith("mp10-"),
+            PreviewRun.config_version != CONTEXT_FORECAST_TRIAL_CONFIG,
         )
         .order_by(PreviewRun.requested_at.desc())
         .limit(limit)
@@ -611,6 +634,9 @@ def _rows_for(session: Session, run: PreviewRun, cache: dict[str, PreviewSection
                 cache[result_id] = None
         picked = cache.get(result_id)
         if picked is None:
+            continue
+        owner = session.get(PreviewRun, picked.run_id)
+        if getattr(owner, "config_version", None) == CONTEXT_FORECAST_TRIAL_CONFIG:
             continue
         rows.append(_section_row_view(picked))
         known.add(result_id)
@@ -746,8 +772,7 @@ def _load_selection_context(
 ):
     """이 경기의 후보 실행과 선택 문서.
 
-    승인 표는 **읽지 않는다**(게시가 승인에 의존하지 않는다). 인자는 호출부 호환용이며
-    무시된다. 승인 조회가 없으므로 승인 조회 장애가 홈 조회 실패로 번지지 않는다.
+    맥락 전망의 현재 선택값과 활성 승인만 공개 조건에 사용한다.
     """
     runs = _read_runs(session, external_id)
     if not runs:
@@ -759,11 +784,21 @@ def _load_selection_context(
         candidates.append(
             {
                 "run_id": run.id,
+                "config_version": getattr(run, "config_version", None),
                 "sections": rows,
                 "composition_result_ids": composition_ids,
             }
         )
-    chosen = select_document(candidates, approved, evidence)
+    requested_version = get_preview_settings().home_context_workflow_version
+    has_context = any(
+        row.get("workflow_id") == CONTEXT_FORECAST_WORKFLOW
+        for run in candidates for row in run["sections"]
+    )
+    selected_version = workflow_approvals.selected_context_version(
+        session, requested_version
+    ) if has_context else None
+    context_approval = {CONTEXT_FORECAST_WORKFLOW: frozenset((selected_version,))} if selected_version else {}
+    chosen = select_document(candidates, context_approval, evidence)
     return runs, candidates, chosen
 
 

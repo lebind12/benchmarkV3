@@ -200,6 +200,9 @@ const storedSections = computed(() => {
   return [...known, ...others]
 })
 
+const hasContextApproval = computed(() =>
+  storedSections.value.some((section) => section.workflow_id === 'section_ai_forecast_context'),
+)
 const openRunFixtureId = computed<number | null>(
   () =>
     runData.value?.preview?.fixture.fixture_id ??
@@ -1323,7 +1326,8 @@ onBeforeUnmount(() => {
 
           <details class="preview-tab__nested" data-testid="preview-inspector" @toggle="inspectorOpen = ($event.target as HTMLDetailsElement).open">
             <summary>노드별 요청·원문 응답·재생(실행 검사)</summary>
-            <RunInspector v-if="inspectorOpen" :run-id="openRunId" hide-approval />
+            <RunInspector v-if="inspectorOpen" :run-id="openRunId"
+              :hide-approval="!hasContextApproval" :approval-workflow="hasContextApproval ? 'section_ai_forecast_context' : undefined" />
           </details>
 
           <details class="preview-tab__nested" data-testid="preview-regeneration" @toggle="toggleRegeneration">
