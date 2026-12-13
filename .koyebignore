@@ -19,3 +19,8 @@ __pycache__/
 .vercel/
 *.pyc
 *.png
+
+# GCP / Vertex AI service account keys
+sa-key.json
+*-sa-key.json
+*service-account*.json

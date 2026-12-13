@@ -46,3 +46,8 @@ out/
 # Supabase CLI runtime
 supabase/.temp/
 supabase/.branches/
+
+# GCP / Vertex AI service account keys
+sa-key.json
+*-sa-key.json
+*service-account*.json

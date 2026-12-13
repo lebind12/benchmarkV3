@@ -1,6 +1,18 @@
 # benchmark 작업 상태
 
-## 현재 요청 — 완료 기능 커밋·푸시·배포 완료 (2026-11-14 04:07 KST 확인)
+## 현재 요청 — Vertex AI 서비스 계정 키 교체 및 Koyeb 운영 배포 완료 (2026-12-13 09:54 KST 확인)
+
+사용자가 제공한 새 서비스 계정 키(`sa-key.json`, 프로젝트 `project-b8a56475-b9f6-49b3-a1d`, 서비스 계정 `wooleefree006@project-b8a56475-b9f6-49b3-a1d.iam.gserviceaccount.com`)로 로컬 및 운영(Koyeb) Vertex AI 설정을 교체하고 배포를 완료했다.
+
+- **보안·무시 규칙**: `sa-key.json` 권한을 `0600`으로 제한했고, 사용자 명시 지시("워커 쓰지말고 직접해주세요")에 따라 `.gitignore`와 `.koyebignore`에 `sa-key.json`, `*-sa-key.json`, `*service-account*.json`을 직접 추가했다. `git check-ignore -v sa-key.json` 매칭과 `git status` 비노출을 확인했다.
+- **Vertex AI 연결 검증**: 교체 전 `sa-key.json`으로 `project-b8a56475-b9f6-49b3-a1d` / `global` / `gemini-3.5-flash` 실호출 1회(`OK`, 토큰 5/1)를 확인했다.
+- **로컬 환경 파일**: `~/.config/match-preview/model-live.env`와 `~/.config/match-preview/m1-news-context-lab.env`의 `PREVIEW_MODEL_PROJECT`, `PREVIEW_MODEL_CREDENTIALS_JSON`을 교체하고 `0600` 권한을 유지했다.
+- **Koyeb 운영 배포**: stdin으로 시크릿 `GOOGLE_APPLICATION_CREDENTIALS_JSON_20261213`(`65c60341`)을 생성하고 `benchmark-v3/api`의 `GOOGLE_CLOUD_PROJECT`, `PREVIEW_MODEL_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS_JSON`, `PREVIEW_MODEL_CREDENTIALS_JSON`을 갱신했다. 신규 배포 `a2a289a0-383a-4e8b-aed9-2c3254ccf64a`가 active/`HEALTHY`이며 운영 `/health` `200 {"status":"ok"}`를 확인했다. 이전 시크릿 `GOOGLE_APPLICATION_CREDENTIALS_JSON_20260913`은 즉시 롤백 대비로 삭제하지 않고 보존했다.
+- **남은 사항**: `.gitignore`·`.koyebignore`·`Plans.md` 변경은 작업트리에 반영된 상태이며(미커밋), 필요 시 커밋·푸시할 수 있다. 워크스페이스 루트의 `sa-key.json`은 git/koyeb 무시 및 `0600` 보호 상태이며 원하면 삭제해도 운영·로컬 실행에 영향이 없다.
+
+---
+
+## 이전 요청 — 완료 기능 커밋·푸시·배포 완료 (2026-11-14 04:07 KST 확인)
 
 사용자가 요청한 커밋·push·배포와 운영 프론트 표시 확인을 완료했다. 기능 커밋 **b2ac969ac3c9310c0544dd6b898e63c0209a39f3**을 origin/main에 push했고 원격 SHA 일치를 확인했다. Vercel `dpl_4vcuPMirkBvJ4g6jk5EyqcxFUrUn` READY를 운영 alias로 승격했고, Koyeb `13237d92-1e6f-453f-b4a8-841a2d413255`가 active/HEALTHY다. 운영 홈의 추천 경기·기존 안내 문구·맨시티–풀럼 저장본문5섹션/점수2:1·사진로드와 운영 도메인 /document의 complete=true/run493ef4a9… 일치를 확인했다. [배포 근거](docs/implementation/match-preview/production-release-2026-11-14.md). 과거421삭제·무관한 기획 정리·로컬 생성물은 커밋에서 제외해 작업트리에 보존했다.
 
